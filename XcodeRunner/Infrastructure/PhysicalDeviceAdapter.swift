@@ -1,0 +1,263 @@
+import Foundation
+
+// MARK: - Physical-device failures
+
+enum PhysicalDeviceAdapterError: LocalizedError {
+    case commandFailed(operation: String, exitCode: Int32)
+    case ambiguousDevices
+    case deviceUnavailable
+    case capabilityUnavailable
+    case appNotInstalled
+    case appAmbiguous
+    case processIdentityUnavailable
+    case processIdentityAmbiguous
+    case ownershipLost
+    case processDidNotStop
+    // 启动失败与尚未取得停止身份分别报告，避免复用身份变化错误。
+    case deviceLocked
+    case launchFailed(exitCode: Int32, details: String)
+    case stopIdentityUnavailable
+
+    var errorDescription: String? {
+        switch self {
+        case let .commandFailed(operation, exitCode): return "\(operation) 失败（exit \(exitCode)）。"
+        case .ambiguousDevices: return "检测到多台有线 iOS 真机，已拒绝自动选择。"
+        case .deviceUnavailable: return "所选有线 iOS 真机当前不可用。"
+        case .capabilityUnavailable: return "真机未开放 Launch Application 或 Process Control 能力。"
+        case .appNotInstalled: return "真机上没有安装当前 Scheme 对应的 App。"
+        case .appAmbiguous: return "真机 App 查询结果不唯一，已拒绝启动。"
+        case .processIdentityUnavailable: return "真机 App 已发起启动，但暂时无法取得唯一进程身份。"
+        case .processIdentityAmbiguous: return "真机目标安装目录下存在多个进程，已拒绝继续。"
+        case .ownershipLost: return "真机进程身份已变化，已跳过 Stop。"
+        case .processDidNotStop: return "真机进程在安全停止时限后仍然存在。"
+        // 锁屏给出可执行提示，其他启动失败保留 devicectl 的原始原因。
+        case .deviceLocked: return "真机已锁定，系统拒绝启动 App。请解锁 iPhone 并保持解锁，然后重新点击 Run。"
+        case let .launchFailed(exitCode, details): return details.isEmpty ? "启动真机 App 失败（exit \(exitCode)）。" : "启动真机 App 失败（exit \(exitCode)）：\n\(details)"
+        case .stopIdentityUnavailable: return "尚未取得真机进程身份，无法安全停止 App，已跳过 Stop。"
+        }
+    }
+
+    // 仅在启动命令失败后识别系统的 Locked 原因，完整输出仍留在 Runtime。
+    static func launchFailure(from result: CommandResult) -> PhysicalDeviceAdapterError { let output = result.stderrText + "\n" + result.stdoutText; if output.contains("BSErrorCodeDescription = Locked") || output.contains("because the device was not, or could not be, unlocked") { return .deviceLocked }; return .launchFailed(exitCode: result.exitCode, details: String(output.trimmingCharacters(in: .whitespacesAndNewlines).suffix(4_000))) }
+}
+
+// MARK: - devicectl inventory DTOs
+
+private struct PhysicalDeviceListEnvelopeDTO: Decodable { let result: PhysicalDeviceListResultDTO }
+private struct PhysicalDeviceListResultDTO: Decodable { let devices: [PhysicalDeviceDTO] }
+// details 会按需连接设备并返回实时状态与能力，列表中的 disconnected 可能只是空闲隧道。
+private struct PhysicalDeviceDetailsEnvelopeDTO: Decodable { let result: PhysicalDeviceDTO }
+private struct PhysicalDeviceDTO: Decodable {
+    let identifier: String?
+    let name: String?
+    let visibilityClass: String?
+    let capabilities: [PhysicalCapabilityDTO]?
+    let properties: PhysicalDevicePropertiesDTO?
+}
+private struct PhysicalCapabilityDTO: Decodable { let featureIdentifier: String?; let name: String? }
+private struct PhysicalDevicePropertiesDTO: Decodable {
+    let hardware: PhysicalHardwareDTO?
+    let connection: PhysicalConnectionDTO?
+    let state: PhysicalStateDTO?
+    let device: PhysicalDeviceNameDTO?
+}
+// Xcode 26.5 将设备型号放在 properties.hardware.marketingName。
+private struct PhysicalHardwareDTO: Decodable { let platform: String?; let reality: String?; let marketingName: String? }
+private struct PhysicalConnectionDTO: Decodable { let state: String?; let transportType: String? }
+private struct PhysicalDeviceNameDTO: Decodable { let name: String? }
+// Xcode 26.5 将用户可见的真机名称放在 properties.state.name。
+private struct PhysicalStateDTO: Decodable { let name: String?; let developerModeStatus: PhysicalDeveloperModeDTO? }
+private struct PhysicalDeveloperModeDTO: Decodable {
+    let enabled: Bool
+
+    init(from decoder: Decoder) throws {
+        if let value = try? decoder.singleValueContainer().decode(String.self) {
+            enabled = value.localizedCaseInsensitiveCompare("enabled") == .orderedSame
+            return
+        }
+        let container = try decoder.container(keyedBy: DynamicCodingKey.self)
+        enabled = container.contains(DynamicCodingKey("enabled"))
+    }
+}
+private struct DynamicCodingKey: CodingKey {
+    let stringValue: String
+    let intValue: Int? = nil
+    init(_ stringValue: String) { self.stringValue = stringValue }
+    init?(stringValue: String) { self.init(stringValue) }
+    init?(intValue: Int) { return nil }
+}
+
+private struct PhysicalAppEnvelopeDTO: Decodable { let result: PhysicalAppResultDTO }
+private struct PhysicalAppResultDTO: Decodable { let apps: [PhysicalAppDTO] }
+private struct PhysicalAppDTO: Decodable { let bundleIdentifier: String?; let bundleVersion: String?; let version: String?; let url: String? }
+private struct PhysicalProcessEnvelopeDTO: Decodable { let result: PhysicalProcessResultDTO }
+private struct PhysicalProcessResultDTO: Decodable { let runningProcesses: [PhysicalProcessDTO] }
+private struct PhysicalProcessDTO: Decodable { let executable: String?; let processIdentifier: Int32? }
+private struct PhysicalTerminateEnvelopeDTO: Decodable { let result: PhysicalTerminateResultDTO? }
+private struct PhysicalTerminateResultDTO: Decodable {}
+private struct PhysicalInstallEnvelopeDTO: Decodable { let result: PhysicalInstallResultDTO? }
+private struct PhysicalInstallResultDTO: Decodable {}
+
+// MARK: - Physical process ownership state
+
+enum PhysicalOwnershipState: Equatable, Sendable {
+    case owned
+    case absent
+    case lost
+}
+
+// MARK: - Xcode 26.5 physical-device adapter
+
+actor PhysicalDeviceAdapter {
+    private let supervisor: CommandSupervisor
+
+    init(supervisor: CommandSupervisor) { self.supervisor = supervisor }
+
+    func destinations() async throws -> [PhysicalDeviceDestination] {
+        let result = try await supervisor.run(spec(label: "Physical device inventory", arguments: ["devicectl", "list", "devices", "--timeout", "5", "--json-output", "-", "--omit-deprecated-fields-in-json"]))
+        guard result.exitCode == 0 else { throw commandError(operation: "读取真机", result: result) }
+        guard let payload = try? JSONDecoder().decode(PhysicalDeviceListEnvelopeDTO.self, from: result.stdout) else { throw PhysicalDeviceAdapterError.commandFailed(operation: "读取真机 JSON", exitCode: result.exitCode) }
+        // 仅探测列表中可连接的有线 iOS 真机；仍以 details 的 connected 状态和真实能力作为运行门禁。
+        var destinations: [PhysicalDeviceDestination] = []; for device in payload.result.devices { if let destination = Self.makeDestination(device) { destinations.append(destination); continue }; guard let identifier = device.identifier, device.visibilityClass?.lowercased() == "default", device.properties?.hardware?.platform?.lowercased() == "ios", device.properties?.hardware?.reality?.lowercased() == "physical", device.properties?.connection?.transportType?.lowercased().contains("wired") == true, device.capabilities?.contains(where: { $0.featureIdentifier == "com.apple.coredevice.feature.connectdevice" }) == true else { continue }; guard let details = try? await supervisor.run(spec(label: "Physical device connection", arguments: ["devicectl", "device", "info", "details", "--device", identifier, "--timeout", "5", "--json-output", "-", "--omit-deprecated-fields-in-json"])), details.exitCode == 0, let envelope = try? JSONDecoder().decode(PhysicalDeviceDetailsEnvelopeDTO.self, from: details.stdout), envelope.result.identifier == identifier, let destination = Self.makeDestination(envelope.result) else { continue }; destinations.append(destination) }; return destinations
+    }
+
+    func validateSelectedDestination(_ destination: PhysicalDeviceDestination) async throws {
+        let available = try await destinations()
+        guard available.count <= 1 else { throw PhysicalDeviceAdapterError.ambiguousDevices }
+        guard let current = available.first, current.id == destination.id else { throw PhysicalDeviceAdapterError.deviceUnavailable }
+        guard current.developerModeEnabled, current.supportsLaunch, current.supportsProcessControl else { throw PhysicalDeviceAdapterError.capabilityUnavailable }
+    }
+
+    func installedApplication(bundleIdentifier: String, executableName: String, destination: PhysicalDeviceDestination) async throws -> PhysicalInstalledApplication {
+        let result = try await supervisor.run(spec(label: "Physical app query", arguments: ["devicectl", "device", "info", "apps", "--device", destination.id, "--bundle-id", bundleIdentifier, "--timeout", "5", "--json-output", "-", "--omit-deprecated-fields-in-json"]))
+        guard result.exitCode == 0 else { throw commandError(operation: "查询真机 App", result: result) }
+        guard let payload = try? JSONDecoder().decode(PhysicalAppEnvelopeDTO.self, from: result.stdout) else { throw PhysicalDeviceAdapterError.commandFailed(operation: "解析真机 App JSON", exitCode: result.exitCode) }
+        let matches = payload.result.apps.filter { $0.bundleIdentifier == bundleIdentifier }
+        guard !matches.isEmpty else { throw PhysicalDeviceAdapterError.appNotInstalled }
+        guard matches.count == 1, let app = matches.first, let url = app.url, let prefix = Self.normalizedFileURLPath(url), let executablePath = Self.installedExecutablePath(prefix: prefix, executableName: executableName) else { throw PhysicalDeviceAdapterError.appAmbiguous }
+        return PhysicalInstalledApplication(bundleIdentifier: bundleIdentifier, version: app.version ?? "", buildVersion: app.bundleVersion ?? "", installedURLPrefix: prefix, installedExecutablePath: executablePath)
+    }
+
+    // 用户发起新的 Run 时，安全停止唯一且路径精确匹配的旧 App 进程。
+    func stopExistingApplicationIfRunning(application: PhysicalInstalledApplication, destination: PhysicalDeviceDestination, launchGeneration: Int, terminateJSONURL: URL) async throws {
+        let process: PhysicalProcessIdentity
+        do {
+            process = try await processIdentity(application: application, destination: destination)
+        } catch PhysicalDeviceAdapterError.processIdentityUnavailable {
+            return
+        }
+        let ownership = PhysicalAppOwnership(deviceID: destination.id, bundleIdentifier: application.bundleIdentifier, installedAppURLPrefix: application.installedURLPrefix, installedExecutablePath: application.installedExecutablePath, process: process, launchGeneration: launchGeneration)
+        try await stop(ownership: ownership, terminateJSONURL: terminateJSONURL)
+    }
+
+    func processIdentity(application: PhysicalInstalledApplication, destination: PhysicalDeviceDestination) async throws -> PhysicalProcessIdentity {
+        let processes = try await runningProcesses(destination: destination)
+        let candidates = processes.filter { $0.normalizedExecutablePath == application.installedExecutablePath }
+        guard candidates.count <= 1 else { throw PhysicalDeviceAdapterError.processIdentityAmbiguous }
+        guard let process = candidates.first else { throw PhysicalDeviceAdapterError.processIdentityUnavailable }
+        return process
+    }
+
+    func ownershipState(_ ownership: PhysicalAppOwnership) async throws -> PhysicalOwnershipState {
+        let destination = PhysicalDeviceDestination(id: ownership.deviceID, name: "Physical iOS Device", supportsLaunch: true, supportsProcessControl: true, developerModeEnabled: true)
+        let processes = try await runningProcesses(destination: destination)
+        let executableCandidates = processes.filter { $0.normalizedExecutablePath == ownership.installedExecutablePath }
+        if executableCandidates.count > 1 { throw PhysicalDeviceAdapterError.processIdentityAmbiguous }
+        if let candidate = executableCandidates.first {
+            return candidate == ownership.process ? .owned : .lost
+        }
+        if processes.contains(where: { $0.processIdentifier == ownership.process.processIdentifier }) { return .lost }
+        return .absent
+    }
+
+    func launchConsoleSpec(bundleIdentifier: String, destination: PhysicalDeviceDestination, jsonURL: URL, executionID: ExecutionID) -> CommandSpec {
+        // --quiet 仅抑制 devicectl 自身的状态文本，App 的 stdout 与 stderr 仍由独立管道完整桥接。
+        spec(id: executionID, label: "Physical console", arguments: ["devicectl", "--quiet", "device", "process", "launch", "--device", destination.id, "--console", "--json-output", jsonURL.path, "--omit-deprecated-fields-in-json", bundleIdentifier])
+    }
+
+    // 使用 Xcode 26.5 devicectl 将已签名的 iphoneos App 安装到当前唯一真机。
+    func install(application: BuiltApplication, destination: PhysicalDeviceDestination, jsonURL: URL, executionID: ExecutionID, onChunk: @escaping @Sendable (CommandChunk) -> Void) async throws {
+        let arguments = ["devicectl", "device", "install", "app", "--device", destination.id, "--timeout", "300", "--json-output", jsonURL.path, "--omit-deprecated-fields-in-json", application.url.path]
+        let result = try await supervisor.run(spec(id: executionID, label: "Physical install", arguments: arguments), onChunk: onChunk)
+        guard result.exitCode == 0 else { throw commandError(operation: "安装真机 App", result: result) }
+        guard let data = try? Data(contentsOf: jsonURL), let envelope = try? JSONDecoder().decode(PhysicalInstallEnvelopeDTO.self, from: data), envelope.result != nil else { throw PhysicalDeviceAdapterError.commandFailed(operation: "解析真机安装 JSON", exitCode: result.exitCode) }
+    }
+
+    func stop(ownership: PhysicalAppOwnership, terminateJSONURL: URL) async throws {
+        switch try await ownershipState(ownership) {
+        case .absent: return
+        case .lost: throw PhysicalDeviceAdapterError.ownershipLost
+        case .owned: break
+        }
+        try await terminate(ownership: ownership, jsonURL: terminateJSONURL, kill: false)
+        for _ in 0..<20 {
+            try await Task.sleep(for: .milliseconds(250))
+            switch try await ownershipState(ownership) {
+            case .absent: return
+            case .lost: throw PhysicalDeviceAdapterError.ownershipLost
+            case .owned: continue
+            }
+        }
+        guard try await ownershipState(ownership) == .owned else { return }
+        try await terminate(ownership: ownership, jsonURL: terminateJSONURL.deletingLastPathComponent().appendingPathComponent("Terminate-Kill.json"), kill: true)
+        for _ in 0..<20 {
+            try await Task.sleep(for: .milliseconds(250))
+            switch try await ownershipState(ownership) {
+            case .absent: return
+            case .lost: throw PhysicalDeviceAdapterError.ownershipLost
+            case .owned: continue
+            }
+        }
+        throw PhysicalDeviceAdapterError.processDidNotStop
+    }
+
+    private func terminate(ownership: PhysicalAppOwnership, jsonURL: URL, kill: Bool) async throws {
+        var arguments = ["devicectl", "device", "process", "terminate", "--device", ownership.deviceID, "--pid", String(ownership.process.processIdentifier), "--timeout", "5", "--json-output", jsonURL.path, "--omit-deprecated-fields-in-json"]
+        if kill { arguments.append("--kill") }
+        let result = try await supervisor.run(spec(label: kill ? "Physical kill" : "Physical terminate", arguments: arguments))
+        guard result.exitCode == 0 else { throw commandError(operation: kill ? "强制停止真机 App" : "停止真机 App", result: result) }
+        guard let data = try? Data(contentsOf: jsonURL), let envelope = try? JSONDecoder().decode(PhysicalTerminateEnvelopeDTO.self, from: data), envelope.result != nil else { throw PhysicalDeviceAdapterError.commandFailed(operation: "解析真机停止 JSON", exitCode: result.exitCode) }
+    }
+
+    private func runningProcesses(destination: PhysicalDeviceDestination) async throws -> [PhysicalProcessIdentity] {
+        let result = try await supervisor.run(spec(label: "Physical process query", arguments: ["devicectl", "device", "info", "processes", "--device", destination.id, "--timeout", "5", "--json-output", "-", "--omit-deprecated-fields-in-json"]))
+        guard result.exitCode == 0 else { throw commandError(operation: "查询真机进程", result: result) }
+        guard let payload = try? JSONDecoder().decode(PhysicalProcessEnvelopeDTO.self, from: result.stdout) else { throw PhysicalDeviceAdapterError.commandFailed(operation: "解析真机进程 JSON", exitCode: result.exitCode) }
+        return payload.result.runningProcesses.compactMap { process in
+            guard let processIdentifier = process.processIdentifier, processIdentifier > 0, let executable = process.executable, let normalized = Self.normalizedFileURLPath(executable) else { return nil }
+            return PhysicalProcessIdentity(processIdentifier: processIdentifier, executable: executable, normalizedExecutablePath: normalized)
+        }
+    }
+
+    private func spec(id: ExecutionID = ExecutionID(), label: String, arguments: [String]) -> CommandSpec {
+        CommandSpec(id: id, label: label, executableURL: URL(fileURLWithPath: "/usr/bin/xcrun"), arguments: arguments, environment: CommandEnvironment.make(), currentDirectoryURL: nil)
+    }
+
+    private func commandError(operation: String, result: CommandResult) -> PhysicalDeviceAdapterError {
+        PhysicalDeviceAdapterError.commandFailed(operation: operation, exitCode: result.exitCode)
+    }
+
+    private static func makeDestination(_ device: PhysicalDeviceDTO) -> PhysicalDeviceDestination? {
+        guard let identifier = device.identifier, !identifier.isEmpty, device.visibilityClass?.lowercased() == "default", let properties = device.properties, properties.hardware?.platform?.lowercased() == "ios", properties.hardware?.reality?.lowercased() == "physical", properties.connection?.state?.lowercased() == "connected", properties.connection?.transportType?.lowercased().contains("wired") == true else { return nil }
+        let capabilities = (device.capabilities ?? []).compactMap { capability -> String? in
+            let value = [capability.featureIdentifier, capability.name].compactMap { $0 }.joined(separator: " ").lowercased()
+            return value.isEmpty ? nil : value
+        }
+        let supportsLaunch = capabilities.contains { $0.contains("launch") && $0.contains("application") }
+        let supportsProcessControl = capabilities.contains { $0.contains("process") && $0.contains("control") }
+        // 优先与 Xcode 一致地显示用户设备名，字段缺失时再退回型号和旧 schema。
+        let name = properties.state?.name ?? properties.hardware?.marketingName ?? properties.device?.name ?? device.name ?? "Physical iOS Device"
+        return PhysicalDeviceDestination(id: identifier, name: name, supportsLaunch: supportsLaunch, supportsProcessControl: supportsProcessControl, developerModeEnabled: properties.state?.developerModeStatus?.enabled == true)
+    }
+
+    private static func normalizedFileURLPath(_ value: String) -> String? {
+        guard let url = URL(string: value), url.isFileURL else { return nil }
+        let path = url.path
+        return path.hasSuffix("/") ? String(path.dropLast()) : path
+    }
+
+    private static func installedExecutablePath(prefix: String, executableName: String) -> String? {
+        guard !executableName.isEmpty, executableName != ".", executableName != "..", !executableName.contains("/") else { return nil }
+        return prefix + "/" + executableName
+    }
+}

@@ -1,0 +1,23 @@
+.derived-data/
+.DS_Store
+*.xcuserstate
+xcuserdata/
+DerivedData/
+
+# Local development records and generated artifacts are not part of the source release.
+.planning-with-files/
+.ui-qa/
+.codex/
+output/
+build/
+/*-qa.md
+/AGENTS.md
+
+# Local credentials and signing material must remain private.
+.env
+.env.*
+*.p12
+*.p8
+*.key
+*.mobileprovision
+*.provisionprofile
