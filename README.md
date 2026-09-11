@@ -2,6 +2,8 @@
 
 Xcode Runner 是一个原生 macOS 多项目运行与日志工作台。它使用 Xcode 自带的命令行工具完成 iOS Simulator 项目的 Build、Install、Launch、Quick Restart、Stop，也能安全启动和停止物理设备上已经安装的开发者 App。
 
+![Xcode Runner 多项目工作台与运行日志界面](docs/images/xcode-runner.png)
+
 ## 当前可用能力
 
 - 顶部项目 Tab，可同时打开多个 `.xcodeproj` 或 `.xcworkspace` 并独立保存选中的 Scheme、Configuration 和 Simulator；物理设备选择不跨进程持久化。
