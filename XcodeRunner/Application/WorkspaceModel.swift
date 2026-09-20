@@ -73,7 +73,13 @@ final class ProjectTabModel: ObservableObject, Identifiable {
     @Published var selectedLogIDs: Set<UInt64> = [] { didSet { if selectedLogIDs != oldValue, !selectedLogIDs.isEmpty { followLogs = false } } }
     // Runtime 日志默认自动换行，仍可通过 Wrap 按钮手动切换。
     @Published var wrapLogs = true
-    @Published var showBuildPane = false
+    // 日志入口（含 Run 自动切换）退出抓包页，采集生命周期仍由工作区持有。
+    @Published var showNetworkPane = false
+    @Published var showBuildPane = false {
+        didSet {
+            showNetworkPane = false
+        }
+    }
 
     var generation = 0
     var activeJob: ActiveJob?
@@ -174,14 +180,38 @@ final class ProjectTabModel: ObservableObject, Identifiable {
         }
     }
 
-    // 一批只发布一次原始数组；已有缓存只检查新增记录，淘汰按会话内单调递增 ID 同步裁剪。
-    fileprivate func applyRuntimeLogBatch(_ entries: [RuntimeLogEntry], removingFirst removalCount: Int) {
-        var updated = runtimeLogs; updated.append(contentsOf: entries); if removalCount > 0 { updated.removeFirst(removalCount) }
-        if let cachedCount = cachedRuntimeLogs?.count { let matches = matchingRuntimeLogs(entries); if cachedCount == runtimeLogs.count && matches.count == entries.count { cachedRuntimeLogs = updated } else { if !matches.isEmpty { cachedRuntimeLogs?.append(contentsOf: matches) }; if removalCount > 0 { if let firstID = updated.first?.id { cachedRuntimeLogs?.removeAll { $0.id < firstID } } else { cachedRuntimeLogs = [] } } } }
-        isApplyingRuntimeBatch = true; runtimeLogs = updated; isApplyingRuntimeBatch = false
-        // 仅对新增且通过过滤的记录查找；淘汰后移除旧命中，不保留跨会话 ID。
-        if showsFindBar && !findText.isEmpty { findMatchIDs.append(contentsOf: matchingRuntimeLogs(entries).filter { $0.message.localizedCaseInsensitiveContains(findText) }.map(\.id)); if removalCount > 0 { if let firstID = updated.first?.id { findMatchIDs.removeAll { $0 < firstID } } else { findMatchIDs = [] } }; reconcileFindTarget() }
-        if removalCount > 0 && !selectedLogIDs.isEmpty { let retained: Set<UInt64> = updated.first.map { first in Set(selectedLogIDs.filter { $0 >= first.id }) } ?? []; if retained != selectedLogIDs { selectedLogIDs = retained } }
+    // 批量发布日志，并按实际淘汰 ID 同步更新缓存、查找和选区。
+    fileprivate func applyRuntimeLogBatch(_ entries: [RuntimeLogEntry], removing removedIDs: Set<UInt64>) {
+        var updated = runtimeLogs
+        updated.append(contentsOf: entries)
+        let matches = matchingRuntimeLogs(entries)
+        if !removedIDs.isEmpty {
+            updated.removeAll { removedIDs.contains($0.id) }
+        }
+        if let cachedCount = cachedRuntimeLogs?.count {
+            if cachedCount == runtimeLogs.count && matches.count == entries.count {
+                cachedRuntimeLogs = updated
+            } else {
+                cachedRuntimeLogs?.append(contentsOf: matches)
+                if !removedIDs.isEmpty {
+                    cachedRuntimeLogs?.removeAll { removedIDs.contains($0.id) }
+                }
+            }
+        }
+        isApplyingRuntimeBatch = true
+        runtimeLogs = updated
+        isApplyingRuntimeBatch = false
+        if showsFindBar && !findText.isEmpty {
+            findMatchIDs.append(contentsOf: matches.filter { $0.message.localizedCaseInsensitiveContains(findText) }.map(\.id))
+            findMatchIDs.removeAll { removedIDs.contains($0) }
+            reconcileFindTarget()
+        }
+        if !removedIDs.isEmpty && !selectedLogIDs.isEmpty {
+            let retained = selectedLogIDs.subtracting(removedIDs)
+            if retained != selectedLogIDs {
+                selectedLogIDs = retained
+            }
+        }
     }
 
     // 清空/新 Run 取消旧定时器并释放待发布数据，防止旧日志稍后重新出现。
@@ -227,6 +257,8 @@ final class WorkspaceModel: ObservableObject {
 
     // 保持预览窗口存活，后续截图替换上一张预览。
     private var screenshotPreview: ScreenshotPreviewController?
+    // 一个工作区只允许一段网络录制，关闭面板后仍由退出流程管理。
+    let networkCapture = NetworkCaptureModel()
     private let supervisor = CommandSupervisor()
     private lazy var toolchainGate = ToolchainGate(supervisor: supervisor)
     private lazy var inspector = ProjectInspector(supervisor: supervisor)
@@ -249,7 +281,7 @@ final class WorkspaceModel: ObservableObject {
     }
 
     var hasActiveJobs: Bool {
-        tabs.contains(where: \.isBusy)
+        networkCapture.isBusy || tabs.contains(where: \.isBusy)
     }
 
     func chooseAndOpenProject() {
@@ -265,47 +297,60 @@ final class WorkspaceModel: ObservableObject {
 
     // 固定点击时的设备，异步完成后即使切换 Tab 也不会截到其他设备。
     func captureScreenshot(_ tabID: ProjectID) {
-        guard let tab = tab(for: tabID), !tab.isTakingScreenshot, let destination = destinations.first(where: { $0.id == tab.selectedDestinationID }) else { return }
+        guard let tab = tab(for: tabID), !tab.isTakingScreenshot, let destination = destinations.first(where: { $0.id == tab.selectedDestinationID }) else {
+            return
+        }
         tab.isTakingScreenshot = true
         Task {
             defer { tab.isTakingScreenshot = false }
-            var output: URL?
             do {
-                let directory = FileManager.default.temporaryDirectory.appendingPathComponent("XcodeRunner-Screenshots", isDirectory: true)
-                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                let formatter = DateFormatter()
-                formatter.dateFormat = "yyyyMMdd-HHmmss"
-                let url = directory.appendingPathComponent("Screenshot-\(formatter.string(from: Date()))-\(UUID().uuidString.prefix(8)).png")
-                output = url
-                let arguments: [String]
-                switch destination {
-                case .simulator:
-                    arguments = ["simctl", "io", destination.id, "screenshot", "--type=png", url.path]
-                case .physical:
-                    arguments = ["devicectl", "device", "capture", "screenshot", "--device", destination.id, "--destination", url.path, "--timeout", "30"]
-                }
-                let spec = CommandSpec(id: ExecutionID(), label: "Device screenshot", executableURL: URL(fileURLWithPath: "/usr/bin/xcrun"), arguments: arguments, environment: CommandEnvironment.make(), currentDirectoryURL: directory)
-                let result = try await supervisor.run(spec)
-                guard result.exitCode == 0, NSImage(contentsOf: url) != nil else {
-                    throw NSError(domain: "XcodeRunner", code: Int(result.exitCode), userInfo: [NSLocalizedDescriptionKey: "无法截取 \(destination.name) 的屏幕。请确认设备已启动、解锁并连接。\n" + String((result.stderrText + result.stdoutText).suffix(2_000))])
-                }
-                let data = try Data(contentsOf: url)
-                try? FileManager.default.removeItem(at: url)
+                let screenshot = try await captureScreenshotData(for: destination)
                 screenshotPreview?.close()
-                let preview = ScreenshotPreviewController(data: data, deviceName: destination.name, filename: url.lastPathComponent)
+                // 刷新闭包固定原目的地，并与所属 Tab 的截屏入口共用互斥状态。
+                let preview = ScreenshotPreviewController(data: screenshot.data, deviceName: destination.name, filename: screenshot.filename) { [weak self] in
+                    guard let self else {
+                        throw CancellationError()
+                    }
+                    guard !tab.isTakingScreenshot else {
+                        throw NSError(domain: "XcodeRunner", code: -1, userInfo: [NSLocalizedDescriptionKey: "当前正在截屏，请稍后重试。"])
+                    }
+                    tab.isTakingScreenshot = true
+                    defer { tab.isTakingScreenshot = false }
+                    return try await self.captureScreenshotData(for: destination)
+                }
                 screenshotPreview = preview
                 preview.showWindow(nil)
                 preview.window?.makeKeyAndOrderFront(nil)
             } catch {
-                if let output {
-                    try? FileManager.default.removeItem(at: output)
-                }
                 let alert = NSAlert()
                 alert.messageText = "截屏失败"
                 alert.informativeText = error.localizedDescription
                 alert.runModal()
             }
         }
+    }
+
+    // 首次截屏和预览刷新共用真机、模拟器命令，成功或失败都会清理临时 PNG。
+    private func captureScreenshotData(for destination: RunDestination) async throws -> (data: Data, filename: String) {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("XcodeRunner-Screenshots", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let url = directory.appendingPathComponent("Screenshot-\(formatter.string(from: Date()))-\(UUID().uuidString.prefix(8)).png")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let arguments: [String]
+        switch destination {
+        case .simulator:
+            arguments = ["simctl", "io", destination.id, "screenshot", "--type=png", url.path]
+        case .physical:
+            arguments = ["devicectl", "device", "capture", "screenshot", "--device", destination.id, "--destination", url.path, "--timeout", "30"]
+        }
+        let spec = CommandSpec(id: ExecutionID(), label: "Device screenshot", executableURL: URL(fileURLWithPath: "/usr/bin/xcrun"), arguments: arguments, environment: CommandEnvironment.make(), currentDirectoryURL: directory)
+        let result = try await supervisor.run(spec)
+        guard result.exitCode == 0, NSImage(contentsOf: url) != nil else {
+            throw NSError(domain: "XcodeRunner", code: Int(result.exitCode), userInfo: [NSLocalizedDescriptionKey: "无法截取 \(destination.name) 的屏幕。请确认设备已启动、解锁并连接。\n" + String((result.stderrText + result.stdoutText).suffix(2_000))])
+        }
+        return (data: try Data(contentsOf: url), filename: url.lastPathComponent)
     }
 
     func openProjectInXcode(_ tabID: ProjectID) { guard let tab = tab(for: tabID) else { return }; Task { do { guard let applicationURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.dt.Xcode") else { throw NSError(domain: "XcodeRunner", code: 1, userInfo: [NSLocalizedDescriptionKey: "未找到 Xcode，请先安装 Xcode。"]) }; try await NSWorkspace.shared.open([tab.container.url], withApplicationAt: applicationURL, configuration: NSWorkspace.OpenConfiguration()) } catch { let alert = NSAlert(); alert.messageText = "无法使用 Xcode 打开工程"; alert.informativeText = error.localizedDescription; alert.alertStyle = .warning; alert.runModal() } } }
@@ -351,7 +396,36 @@ final class WorkspaceModel: ObservableObject {
     // 顺序处理拖入项，复用校验与去重；无效项单独报告，不中断有效工程加载。
     func openDroppedProjects(_ urls: [URL]) { var invalid: [String] = []; for url in urls { guard url.isFileURL, Self.makeContainer(url: url) != nil else { invalid.append(url.lastPathComponent); continue }; addProject(url: url) }; if !invalid.isEmpty { let alert = NSAlert(); alert.messageText = "部分文件无法打开"; alert.informativeText = "只支持存在的 .xcworkspace 或 .xcodeproj 工程：\n" + invalid.joined(separator: "\n"); alert.runModal() } }
     // 每次保存默认打开当前用户的下载目录；面板打开前截取正文快照，保存失败不更改日志。
-    func saveRuntimeLogs(_ tabID: ProjectID, window: NSWindow) { guard let tab = tab(for: tabID), !tab.showBuildPane, !tab.filteredRuntimeLogs.isEmpty, window.attachedSheet == nil else { return }; let text = tab.filteredRuntimeLogs.map(\.message).joined(separator: "\n"); let formatter = DateFormatter(); formatter.dateFormat = "yyyyMMdd-HHmmss"; let panel = NSSavePanel(); panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first; panel.title = "保存过滤后的日志"; panel.allowedContentTypes = [UTType(filenameExtension: "log") ?? .plainText]; panel.nameFieldStringValue = "\(tab.container.displayName)-\(formatter.string(from: Date())).log"; panel.beginSheetModal(for: window) { response in guard response == .OK, let url = panel.url else { return }; Task { do { try await Task.detached(priority: .utility) { try text.write(to: url, atomically: true, encoding: .utf8) }.value } catch { let alert = NSAlert(); alert.messageText = "保存日志失败"; alert.informativeText = error.localizedDescription; await alert.beginSheetModal(for: window) } } } }
+    func saveRuntimeLogs(_ tabID: ProjectID, window: NSWindow) {
+        guard let tab = tab(for: tabID), !tab.showBuildPane, !tab.filteredRuntimeLogs.isEmpty, window.attachedSheet == nil else {
+            return
+        }
+        let text = tab.filteredRuntimeLogs.map(\.message).joined(separator: "\n")
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let panel = NSSavePanel()
+        panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        panel.title = "保存过滤后的日志"
+        panel.allowedContentTypes = [UTType(filenameExtension: "log") ?? .plainText]
+        panel.nameFieldStringValue = "\(tab.container.displayName)-\(formatter.string(from: Date())).log"
+        panel.beginSheetModal(for: window) { response in
+            guard response == .OK, let url = panel.url else {
+                return
+            }
+            Task {
+                do {
+                    try await Task.detached(priority: .utility) { try text.write(to: url, atomically: true, encoding: .utf8) }.value
+                    // 文件写入成功后打开所在目录，并在 Finder 中选中本次保存的日志。
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                } catch {
+                    let alert = NSAlert()
+                    alert.messageText = "保存日志失败"
+                    alert.informativeText = error.localizedDescription
+                    await alert.beginSheetModal(for: window)
+                }
+            }
+        }
+    }
 
     // 保存面板打开时固定快照，保留当前缓冲原文和 stderr 标识，写入失败显示独立提示。
     func saveBuildLogs(_ tabID: ProjectID, window: NSWindow) {
@@ -370,6 +444,8 @@ final class WorkspaceModel: ObservableObject {
             Task {
                 do {
                     try await Task.detached(priority: .utility) { try text.write(to: url, atomically: true, encoding: .utf8) }.value
+                    // 文件写入成功后打开所在目录，并在 Finder 中选中本次保存的日志。
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
                 } catch {
                     let alert = NSAlert()
                     alert.messageText = "保存构建日志失败"
@@ -606,6 +682,8 @@ final class WorkspaceModel: ObservableObject {
     }
 
     func stopAllAndWait() async {
+        // 先保存网络录制，再停止目标 App，避免丢失最后的 HTTP 事务。
+        await networkCapture.stopAndWait()
         // 退出应用时先撤销重启请求，避免旧任务清理后再创建新任务。
         for tab in tabs { tab.isRestarting = false }
         let activeTabIDs = tabs.filter(\.isBusy).map(\.id)
@@ -1288,24 +1366,33 @@ final class WorkspaceModel: ObservableObject {
         }
     }
 
-    // 保留原来的条数/字节预算及按 1,000 条淘汰策略，一次性提交追加和裁剪后的快照。
+    // 使用 30 万条/512 MiB 预算，始终按接收顺序淘汰最早日志，不受过滤条件影响。
     private func flushRuntimeLogs(_ tab: ProjectTabModel) {
-        tab.runtimeLogFlushTask?.cancel(); tab.runtimeLogFlushTask = nil
+        tab.runtimeLogFlushTask?.cancel()
+        tab.runtimeLogFlushTask = nil
         guard !tab.pendingRuntimeLogs.isEmpty else { return }
         let entries = tab.pendingRuntimeLogs
         var bytes = tab.runtimePayloadBytes + tab.pendingRuntimePayloadBytes
-        tab.pendingRuntimeLogs = []; tab.pendingRuntimePayloadBytes = 0
-        let oldCount = tab.runtimeLogs.count, total = oldCount + entries.count
-        var removalCount = 0
-        while total - removalCount > 100_000 || bytes > 128 * 1_024 * 1_024 {
-            let count = min(max(1_000, total - removalCount - 100_000), total - removalCount)
-            guard count > 0 else { break }
-            for index in removalCount..<(removalCount + count) { bytes -= Self.runtimePayloadSize(index < oldCount ? tab.runtimeLogs[index] : entries[index - oldCount]) }
-            removalCount += count
+        tab.pendingRuntimeLogs = []
+        tab.pendingRuntimePayloadBytes = 0
+        let total = tab.runtimeLogs.count + entries.count
+        var removedIDs = Set<UInt64>()
+        if total > 300_000 || bytes > 512 * 1_024 * 1_024 {
+            let candidates = tab.runtimeLogs + entries
+            let batchTarget = min(total, max(1_000, total - 300_000))
+            for entry in candidates {
+                if removedIDs.count >= batchTarget && bytes <= 512 * 1_024 * 1_024 {
+                    break
+                }
+                removedIDs.insert(entry.id)
+                bytes -= Self.runtimePayloadSize(entry)
+            }
         }
-        tab.applyRuntimeLogBatch(entries, removingFirst: removalCount)
+        tab.applyRuntimeLogBatch(entries, removing: removedIDs)
         tab.runtimePayloadBytes = max(0, bytes)
-        if removalCount > 0 { tab.droppedRuntimeLogCount += removalCount }
+        if !removedIDs.isEmpty {
+            tab.droppedRuntimeLogCount += removedIDs.count
+        }
     }
 
     // 结束流时只冲刷仍属于当前作业的尾部，迟到的旧作业回调不能发布新会话队列。
@@ -1594,11 +1681,11 @@ extension WorkspaceModel {
     }
     // 填充合成缓冲后由正式追加入口触发既有预算淘汰，不修改预算阈值。
     func evictSelectionPreviewLogs(_ tab: ProjectTabModel) {
-        guard ProcessInfo.processInfo.arguments.contains("--design-preview"), ProcessInfo.processInfo.arguments.contains("--selection-preview"), tab.nextLogSequence <= 100_000 else { return }
+        guard ProcessInfo.processInfo.arguments.contains("--design-preview"), ProcessInfo.processInfo.arguments.contains("--selection-preview"), tab.nextLogSequence <= 300_000 else { return }
         // 手工淘汰预览也先提交已分配 ID 的待发布记录，避免跳过它们。
         flushRuntimeLogs(tab)
-        tab.runtimeLogs += (tab.nextLogSequence...100_000).map { RuntimeLogEntry(id: $0, timestamp: Date(), level: .info, source: .console, subsystem: "Preview", category: "Selection", process: tab.container.displayName, thread: "main", message: "合成淘汰记录 \($0)") }
-        tab.nextLogSequence = 100_001; tab.runtimePayloadBytes = tab.runtimeLogs.reduce(0) { $0 + Self.runtimePayloadSize($1) }
+        tab.runtimeLogs += (tab.nextLogSequence...300_000).map { RuntimeLogEntry(id: $0, timestamp: Date(), level: .info, source: .console, subsystem: "Preview", category: "Selection", process: tab.container.displayName, thread: "main", message: "合成淘汰记录 \($0)") }
+        tab.nextLogSequence = 300_001; tab.runtimePayloadBytes = tab.runtimeLogs.reduce(0) { $0 + Self.runtimePayloadSize($1) }
         appendSelectionPreviewLog(tab)
     }
 }

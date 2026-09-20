@@ -62,7 +62,7 @@ private struct PhysicalDevicePropertiesDTO: Decodable {
     let device: PhysicalDeviceNameDTO?
 }
 // Xcode 26.5 将设备型号放在 properties.hardware.marketingName。
-private struct PhysicalHardwareDTO: Decodable { let platform: String?; let reality: String?; let marketingName: String? }
+private struct PhysicalHardwareDTO: Decodable { let platform: String?; let reality: String?; let marketingName: String?; let udid: String? }
 private struct PhysicalConnectionDTO: Decodable { let state: String?; let transportType: String? }
 private struct PhysicalDeviceNameDTO: Decodable { let name: String? }
 // Xcode 26.5 将用户可见的真机名称放在 properties.state.name。
@@ -89,7 +89,7 @@ private struct DynamicCodingKey: CodingKey {
 
 private struct PhysicalAppEnvelopeDTO: Decodable { let result: PhysicalAppResultDTO }
 private struct PhysicalAppResultDTO: Decodable { let apps: [PhysicalAppDTO] }
-private struct PhysicalAppDTO: Decodable { let bundleIdentifier: String?; let bundleVersion: String?; let version: String?; let url: String? }
+private struct PhysicalAppDTO: Decodable { let bundleIdentifier: String?; let name: String?; let builtByDeveloper: Bool?; let bundleVersion: String?; let version: String?; let url: String? }
 private struct PhysicalProcessEnvelopeDTO: Decodable { let result: PhysicalProcessResultDTO }
 private struct PhysicalProcessResultDTO: Decodable { let runningProcesses: [PhysicalProcessDTO] }
 private struct PhysicalProcessDTO: Decodable { let executable: String?; let processIdentifier: Int32? }
@@ -126,6 +126,39 @@ actor PhysicalDeviceAdapter {
         guard available.count <= 1 else { throw PhysicalDeviceAdapterError.ambiguousDevices }
         guard let current = available.first, current.id == destination.id else { throw PhysicalDeviceAdapterError.deviceUnavailable }
         guard current.developerModeEnabled, current.supportsLaunch, current.supportsProcessControl else { throw PhysicalDeviceAdapterError.capabilityUnavailable }
+    }
+
+    // CoreDevice 标识与 Instruments 的硬件 UDID 不同，录制前从同一设备详情精确转换。
+    func instrumentsDeviceIdentifier(_ destination: PhysicalDeviceDestination) async throws -> String {
+        let result = try await supervisor.run(spec(label: "Instruments device identity", arguments: ["devicectl", "device", "info", "details", "--device", destination.id, "--timeout", "5", "--json-output", "-", "--omit-deprecated-fields-in-json"]))
+        guard result.exitCode == 0 else { throw commandError(operation: "核对抓包设备", result: result) }
+        let envelope = try JSONDecoder().decode(PhysicalDeviceDetailsEnvelopeDTO.self, from: result.stdout)
+        guard envelope.result.identifier == destination.id, let udid = envelope.result.properties?.hardware?.udid, !udid.isEmpty else { throw PhysicalDeviceAdapterError.deviceUnavailable }
+        return udid
+    }
+
+    // 已安装开发包入口只依赖设备元数据，不假定 App 显示名等于可执行文件名。
+    func captureApplications(destination: PhysicalDeviceDestination) async throws -> [(bundleID: String, name: String)] {
+        let result = try await supervisor.run(spec(label: "Capture app list", arguments: ["devicectl", "device", "info", "apps", "--device", destination.id, "--timeout", "10", "--json-output", "-", "--omit-deprecated-fields-in-json"]))
+        guard result.exitCode == 0 else { throw commandError(operation: "查询已安装 App", result: result) }
+        let payload = try JSONDecoder().decode(PhysicalAppEnvelopeDTO.self, from: result.stdout)
+        return payload.result.apps.compactMap { app in
+            guard app.builtByDeveloper == true, let bundleID = app.bundleIdentifier else { return nil }
+            return (bundleID: bundleID, name: app.name ?? bundleID)
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    // 重新查询安装目录，再用主可执行文件所在目录核对进程，排除扩展和相似名称。
+    func captureProcess(bundleIdentifier: String, destination: PhysicalDeviceDestination) async throws -> PhysicalProcessIdentity {
+        let result = try await supervisor.run(spec(label: "Capture app identity", arguments: ["devicectl", "device", "info", "apps", "--device", destination.id, "--bundle-id", bundleIdentifier, "--timeout", "5", "--json-output", "-", "--omit-deprecated-fields-in-json"]))
+        guard result.exitCode == 0 else { throw commandError(operation: "查询抓包 App", result: result) }
+        let apps = try JSONDecoder().decode(PhysicalAppEnvelopeDTO.self, from: result.stdout).result.apps.filter { $0.bundleIdentifier == bundleIdentifier }
+        guard apps.count == 1, let app = apps.first, let url = app.url, let prefix = Self.normalizedFileURLPath(url) else { throw PhysicalDeviceAdapterError.appNotInstalled }
+        guard app.builtByDeveloper == true else { throw NetworkCaptureError.message("该 App 未被设备标记为开发包，本入口仅支持开发签名 App。") }
+        let candidates = try await runningProcesses(destination: destination).filter { URL(fileURLWithPath: $0.normalizedExecutablePath).deletingLastPathComponent().path == prefix }
+        guard candidates.count <= 1 else { throw PhysicalDeviceAdapterError.processIdentityAmbiguous }
+        guard let process = candidates.first else { throw PhysicalDeviceAdapterError.processIdentityUnavailable }
+        return process
     }
 
     func installedApplication(bundleIdentifier: String, executableName: String, destination: PhysicalDeviceDestination) async throws -> PhysicalInstalledApplication {

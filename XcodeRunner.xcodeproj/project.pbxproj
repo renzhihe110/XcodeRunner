@@ -23,6 +23,8 @@
 		BFA702373B3DDF2F5E9D0F14 /* AppTerminationDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD9F179B0D013D901B6202DB /* AppTerminationDelegate.swift */; };
 		C963F2098A319C0A18492A0F /* XcodeRunnerApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF71F95D11D755351E205D95 /* XcodeRunnerApp.swift */; };
 		ECC498C4BBE1FDBADB39EDE6 /* PhysicalDeviceAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA0E5771ECDB410C5E52D9C3 /* PhysicalDeviceAdapter.swift */; };
+		F09112000000000000000010 /* NetworkCaptureModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F09112000000000000000000 /* NetworkCaptureModel.swift */; };
+		F09112000000000000000011 /* NetworkCaptureView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F09112000000000000000001 /* NetworkCaptureView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -44,6 +46,8 @@
 		E14B5133532727E90A93F150 /* WorkspaceModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceModel.swift; sourceTree = "<group>"; };
 		E25A9C2E78C9F6FA2876AA7B /* TemporaryDirectoryManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TemporaryDirectoryManager.swift; sourceTree = "<group>"; };
 		FA0E5771ECDB410C5E52D9C3 /* PhysicalDeviceAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhysicalDeviceAdapter.swift; sourceTree = "<group>"; };
+		F09112000000000000000000 /* NetworkCaptureModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkCaptureModel.swift; sourceTree = "<group>"; };
+		F09112000000000000000001 /* NetworkCaptureView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkCaptureView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -97,6 +101,7 @@
 		D669C682837CF329307D79F0 /* Features */ = {
 			isa = PBXGroup;
 			children = (
+				F09112000000000000000001 /* NetworkCaptureView.swift */,
 				4E38B068F2A6503B17D913DE /* RuntimeLogTable.swift */,
 				05EDD07EAF52473E08052AA4 /* WorkspaceView.swift */,
 			);
@@ -121,6 +126,7 @@
 		E9C06EAE852726E75E59EF4E /* Application */ = {
 			isa = PBXGroup;
 			children = (
+				F09112000000000000000000 /* NetworkCaptureModel.swift */,
 				3C2CB8E13B310B0AAF21E6E0 /* DeviceExecutionRegistry.swift */,
 				E14B5133532727E90A93F150 /* WorkspaceModel.swift */,
 			);
@@ -187,6 +193,8 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				F09112000000000000000011 /* NetworkCaptureView.swift in Sources */,
+				F09112000000000000000010 /* NetworkCaptureModel.swift in Sources */,
 				BFA702373B3DDF2F5E9D0F14 /* AppTerminationDelegate.swift in Sources */,
 				210C8327C876E94669E246F1 /* BuildProgress.swift in Sources */,
 				512E70FB64F1B98216E211D1 /* CommandSupervisor.swift in Sources */,

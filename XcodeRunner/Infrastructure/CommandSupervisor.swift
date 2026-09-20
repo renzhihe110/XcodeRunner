@@ -150,6 +150,13 @@ actor CommandSupervisor {
         }
     }
 
+    // Instruments 收到 SIGINT 后需要时间落盘，允许调用方等待正常退出而不升级信号。
+    func interrupt(_ id: ExecutionID) -> Bool {
+        guard let managed = active[id], managed.process.isRunning else { return false }
+        managed.process.interrupt()
+        return true
+    }
+
     func cancel(_ id: ExecutionID) async {
         guard let managed = active[id], managed.process.isRunning else { return }
         managed.process.interrupt()

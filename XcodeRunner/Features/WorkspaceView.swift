@@ -29,7 +29,7 @@ struct RunnerFocusRequest { let id = UUID(); let tabID: ProjectID; let action: R
     @Published var focusRequest: RunnerFocusRequest?
     // 菜单与本地快捷键共用窗口校验，弹出的保存面板不触发底层日志操作。
     var acceptsCommands: Bool { window?.isKeyWindow == true && window?.attachedSheet == nil && NSApp.modalWindow == nil }
-    func perform(_ action: RunnerLogAction) { guard acceptsCommands, let workspace else { return }; if action == .nextTab { workspace.selectNextTab(); return }; guard let tab = workspace.selectedTab else { return }; if action == .find || action == .filter { tab.showBuildPane = false; if action == .find { tab.showsFindBar = true }; focusRequest = RunnerFocusRequest(tabID: tab.id, action: action); return }; guard !tab.showBuildPane else { return }; switch action { case .clear: workspace.clearRuntimeLogs(tab.id); case .pause: tab.followLogs.toggle(); case .save: if let window { workspace.saveRuntimeLogs(tab.id, window: window) }; default: break } }
+    func perform(_ action: RunnerLogAction) { guard acceptsCommands, let workspace else { return }; if action == .nextTab { workspace.selectNextTab(); return }; guard let tab = workspace.selectedTab else { return }; if action == .find || action == .filter { tab.showBuildPane = false; if action == .find { tab.showsFindBar = true }; focusRequest = RunnerFocusRequest(tabID: tab.id, action: action); return }; guard !tab.showBuildPane && !tab.showNetworkPane else { return }; switch action { case .clear: workspace.clearRuntimeLogs(tab.id); case .pause: tab.followLogs.toggle(); case .save: if let window { workspace.saveRuntimeLogs(tab.id, window: window) }; default: break } }
 
     @Published var isAlwaysOnTop = false { didSet { window?.level = isAlwaysOnTop ? .floating : .normal } }
     private var restoreFrame: NSRect?
@@ -52,6 +52,8 @@ private struct WindowChrome: NSViewRepresentable {
     final class ChromeView: NSView {
         weak var controls: RunnerWindowControls?
         private var keyMonitor: Any?
+        // 每个工作区窗口只在首次挂载时最大化，之后允许手动调整尺寸。
+        private var didRequestInitialMaximize = false
         // 在系统窗口循环快捷键之前接收 Cmd 加波浪号所在键（不按 Shift），并统一处理文本编辑期间的日志命令。
         override func viewWillMove(toWindow newWindow: NSWindow?) { super.viewWillMove(toWindow: newWindow); if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor = nil }; if newWindow != nil { keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in guard let self, event.window === self.window, let controls = self.controls, controls.acceptsCommands else { return event }; let flags = event.modifierFlags.intersection([.command, .control, .shift, .option]); let key = event.charactersIgnoringModifiers?.lowercased(); let action: RunnerLogAction?; if flags == .command, key == "`" || key == "~" { action = .nextTab } else if flags == .command { action = ["f": .find, "g": .filter, "k": .filter, "d": .clear, "p": .pause, "s": .save][key ?? ""] } else { action = nil }; guard let action else { return event }; controls.perform(action); return nil } } }
         func bindWindow() { guard let window, let controls else { return }; controls.window = window; window.level = controls.isAlwaysOnTop ? .floating : .normal; effectiveAppearance.performAsCurrentDrawingAppearance { window.backgroundColor = NSColor(RunnerPalette.window) } }
@@ -71,6 +73,20 @@ private struct WindowChrome: NSViewRepresentable {
                 }
             }
             #endif
+            // 启动时铺满屏幕可用区域，保留菜单栏和程序坞；设计预览使用固定视口。
+            if let window, !didRequestInitialMaximize {
+                didRequestInitialMaximize = true
+                #if DEBUG
+                if ProcessInfo.processInfo.arguments.contains("--design-preview") {
+                    return
+                }
+                #endif
+                DispatchQueue.main.async { [weak window] in
+                    if let window, let screen = window.screen {
+                        window.setFrame(screen.visibleFrame, display: true)
+                    }
+                }
+            }
         }
         override func layout() {
             super.layout()
@@ -160,12 +176,20 @@ private struct ProjectTabButton: View {
 
 // MARK: - Runtime and Build are two views of the same run.
 private struct ProjectWorkspace: View {
+    @EnvironmentObject private var workspace: WorkspaceModel
     @ObservedObject var tab: ProjectTabModel
     var body: some View {
         VStack(spacing: 0) {
             RunToolbar(tab: tab)
-            if tab.showBuildPane { BuildDrawer(tab: tab) } else { RuntimePane(tab: tab) }
-            if tab.showBuildSummary, tab.buildSummary != nil || !tab.buildLines.isEmpty { BuildSummaryCard(tab: tab).padding(.horizontal, 8).padding(.vertical, 6) }
+            // 三个面板共享主窗口内容区；抓包结果和任务保留在工作区模型中。
+            if tab.showNetworkPane {
+                NetworkCaptureView(capture: workspace.networkCapture, tab: tab)
+            } else if tab.showBuildPane {
+                BuildDrawer(tab: tab)
+            } else {
+                RuntimePane(tab: tab)
+            }
+            if !tab.showNetworkPane, tab.showBuildSummary, tab.buildSummary != nil || !tab.buildLines.isEmpty { BuildSummaryCard(tab: tab).padding(.horizontal, 8).padding(.vertical, 6) }
             StatusBar(tab: tab)
         }.alert("运行失败", isPresented: Binding(get: { tab.errorMessage != nil }, set: { if !$0 { tab.errorMessage = nil } })) { Button("确定") { tab.errorMessage = nil } } message: { Text(tab.errorMessage ?? "未知错误") }
     }
@@ -241,7 +265,11 @@ private struct RunToolbar: View {
                     action(tab.isTakingScreenshot ? "截屏中" : "截屏", icon: "camera", color: RunnerPalette.accent, enabled: !tab.isTakingScreenshot && workspace.destinations.contains(where: { $0.id == tab.selectedDestinationID })) { workspace.captureScreenshot(tab.id) }.help("截取当前设备屏幕，预览、复制或保存图片")
                 }
                 toolbarDivider
-                HStack(spacing: 0) { modeButton("构建日志", active: tab.showBuildPane) { tab.showBuildPane = true }; modeButton("运行日志", active: !tab.showBuildPane) { tab.showBuildPane = false } }.clipShape(RoundedRectangle(cornerRadius: 5)).runnerBorder()
+                HStack(spacing: 0) {
+                    modeButton("构建日志", active: !tab.showNetworkPane && tab.showBuildPane) { tab.showBuildPane = true }
+                    modeButton("运行日志", active: !tab.showNetworkPane && !tab.showBuildPane) { tab.showBuildPane = false }
+                    modeButton("抓包", active: tab.showNetworkPane) { tab.showNetworkPane = true }
+                }.clipShape(RoundedRectangle(cornerRadius: 5)).runnerBorder()
                 Spacer(minLength: 0)
                 if geometry.size.width >= 1_180 { toolbarDivider; HStack(alignment: .top, spacing: 10) { Circle().fill(tab.displayStatusColor).frame(width: 8, height: 8).padding(.top, 5); VStack(alignment: .leading, spacing: 3) { Text(tab.displayStatus); RunDuration(tab: tab).foregroundStyle(RunnerPalette.secondary) } }.frame(width: wide ? 130 : 85, alignment: .leading).help(tab.statusMessage) }
             }.padding(.horizontal, 20).frame(height: 76)
@@ -349,6 +377,15 @@ private struct RuntimePane: View {
                         tab.followLogs = true
                     }.buttonStyle(.plain).foregroundStyle(RunnerPalette.accent).help("回到当前筛选结果的最新日志，并开启自动跟随")
                 }.font(.system(size: 12)).padding(.horizontal, 20).frame(height: 36).background(RunnerPalette.chrome)
+            }
+            // 超限提示与累计淘汰数同步；清空日志或开始新会话后自动消失。
+            if tab.droppedRuntimeLogCount > 0 {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                    Text("日志超过缓冲上限，已按时间顺序淘汰最早的 \(tab.droppedRuntimeLogCount.formatted()) 条。过滤匹配的日志也可能被淘汰，已淘汰内容无法恢复。")
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }.font(.system(size: 12)).foregroundStyle(RunnerPalette.warning).padding(.horizontal, 20).padding(.vertical, 8).background(RunnerPalette.warning.opacity(0.08))
             }
             if tab.showsFindBar { RuntimeFindBar(tab: tab).zIndex(1) }
             RuntimeLogTable(entries: tab.filteredRuntimeLogs, selectedIDs: $tab.selectedLogIDs, visibleColumns: visibleColumns, fontSize: logFontSize, wrapsMessages: tab.wrapLogs, followsLatest: tab.followLogs, findText: tab.showsFindBar ? tab.findText : "", currentFindID: tab.currentFindID, findNavigationRevision: tab.findNavigationRevision, isCurrentSession: { [generation = tab.generation] in tab.generation == generation }).id(tab.generation)
@@ -988,11 +1025,13 @@ private final class ScreenshotPreviewWindow: NSWindow {
 }
 
 @MainActor final class ScreenshotPreviewController: NSWindowController {
-    init(data: Data, deviceName: String, filename: String) {
+    init(data: Data, deviceName: String, filename: String, refresh: @escaping @MainActor () async throws -> (data: Data, filename: String)) {
         // 按当前屏幕与图片比例计算初始尺寸，为标题栏、工具栏和状态栏预留空间。
         let screen = NSApp.keyWindow?.screen ?? NSScreen.main
         let available = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1200, height: 900)
-        let imageSize = NSImage(data: data)?.size ?? NSSize(width: 400, height: 800)
+        // 截图流程已验证 PNG 有效，此处解码一次供尺寸计算和画布复用。
+        let image = NSImage(data: data)!
+        let imageSize = image.size
         let maxWidth = available.width * 0.92
         let maxHeight = available.height * 0.94
         let imageScale = min((maxWidth - 24) / imageSize.width, (maxHeight - 118) / imageSize.height)
@@ -1002,7 +1041,7 @@ private final class ScreenshotPreviewWindow: NSWindow {
         window.minSize = NSSize(width: 560, height: 420)
         window.isReleasedWhenClosed = false
         super.init(window: window)
-        window.contentView = NSHostingView(rootView: ScreenshotPreview(data: data, filename: filename, window: window))
+        window.contentView = NSHostingView(rootView: ScreenshotPreview(data: data, image: image, filename: filename, refresh: refresh, window: window))
         window.setFrameOrigin(NSPoint(x: available.midX - window.frame.width / 2, y: available.midY - window.frame.height / 2))
     }
 
@@ -1013,13 +1052,23 @@ private final class ScreenshotPreviewWindow: NSWindow {
 private enum ScreenshotZoomAction { case fit, zoomIn, zoomOut, actualSize }
 
 private struct ScreenshotPreview: View {
-    let data: Data
-    let filename: String
-    let window: NSWindow
+    // 刷新只替换当前截图，保留窗口和用户正在使用的缩放状态。
+    @State var data: Data
+    @State var image: NSImage
+    @State var filename: String
+    // 截屏命令由工作区注入，闭包始终绑定首次截图的真机或模拟器。
+    let refresh: @MainActor () async throws -> (data: Data, filename: String)
+    // 弱引用避免窗口与 SwiftUI 内容相互持有。
+    weak var window: NSWindow?
     @State private var zoom = 1.0
     @State private var zoomRevision = 0
     @State private var zoomAction: ScreenshotZoomAction = .fit
     @State private var feedback = "尚未保存"
+    @State private var isRefreshing = false
+    @State private var hasCopiedInitialImage = false
+    @State private var toastMessage: String?
+    @State private var toastIsError = false
+    @State private var toastRevision = 0
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1034,11 +1083,22 @@ private struct ScreenshotPreview: View {
                 Button("100%") { requestZoom(.actualSize) }.buttonStyle(.plain).help("恢复原始大小")
                 Text("\(Int(zoom * 100))%").monospacedDigit().foregroundStyle(RunnerPalette.secondary).font(.system(size: 11)).frame(width: 42)
                 Spacer(minLength: 8)
+                // 使用图标按钮保留窄窗口空间，并支持 Command-R 刷新同一设备。
+                Button(isRefreshing ? "正在截屏" : "刷新截屏", systemImage: isRefreshing ? "hourglass" : "arrow.clockwise", action: refreshScreenshot).labelStyle(.iconOnly).keyboardShortcut("r", modifiers: .command).disabled(isRefreshing).help("刷新截屏（⌘R）")
                 Button("复制图片", systemImage: "doc.on.doc", action: copyImage).keyboardShortcut("c", modifiers: .command)
                 Button("保存…", systemImage: "square.and.arrow.down", action: saveImage).keyboardShortcut("s", modifiers: .command).buttonStyle(.borderedProminent).tint(RunnerPalette.accent)
             }.controlSize(.large).padding(.horizontal, 16).frame(height: 56).background(RunnerPalette.chrome)
             Divider()
-            ScreenshotCanvas(image: NSImage(data: data)!, zoomRevision: zoomRevision, zoomAction: zoomAction, zoomChanged: { zoom = $0 }, copy: copyImage, save: saveImage, close: { window.close() })
+            ScreenshotCanvas(image: image, zoomRevision: zoomRevision, zoomAction: zoomAction, zoomChanged: { zoom = $0 }, refresh: refreshScreenshot, copy: copyImage, save: saveImage, close: { window?.close() })
+                .overlay(alignment: .top) {
+                    // 提示覆盖在画布上方，自动消失且不阻挡图片拖动或缩放。
+                    if let toastMessage {
+                        Label(toastMessage, systemImage: toastIsError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                            .font(.system(size: 13, weight: .medium)).lineLimit(3).padding(.horizontal, 16).padding(.vertical, 10)
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10)).shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+                            .padding(16).allowsHitTesting(false).transition(.opacity)
+                    }
+                }
             Divider()
             HStack {
                 Text("滚轮缩放 · 拖动查看")
@@ -1046,6 +1106,64 @@ private struct ScreenshotPreview: View {
                 Text(feedback).lineLimit(1).help(feedback)
             }.font(.system(size: 11)).foregroundStyle(RunnerPalette.secondary).padding(.horizontal, 16).frame(height: 28).background(RunnerPalette.chrome)
         }.frame(minWidth: 560, minHeight: 420)
+        .onAppear {
+            // 首次截图和刷新共用复制提示，每个预览只自动复制初始图片一次。
+            guard !hasCopiedInitialImage else {
+                return
+            }
+            hasCopiedInitialImage = true
+            copyImage(successMessage: "截屏成功，已复制到剪贴板")
+        }
+        .task(id: toastRevision) {
+            // 新提示会取消旧计时，连续复制时仍保留完整的展示时间。
+            guard toastMessage != nil else {
+                return
+            }
+            do {
+                try await Task.sleep(for: .seconds(3))
+            } catch {
+                return
+            }
+            withAnimation { toastMessage = nil }
+        }
+    }
+
+    // 截图成功后才替换预览并复制；失败保留原图，关闭窗口后忽略迟到的结果。
+    private func refreshScreenshot() {
+        guard !isRefreshing else {
+            return
+        }
+        isRefreshing = true
+        Task {
+            defer { isRefreshing = false }
+            do {
+                let screenshot = try await refresh()
+                guard let window, window.isVisible else {
+                    return
+                }
+                guard let refreshedImage = NSImage(data: screenshot.data) else {
+                    showToast("刷新失败，无法读取截屏图片", isError: true)
+                    return
+                }
+                data = screenshot.data
+                image = refreshedImage
+                filename = screenshot.filename
+                copyImage(successMessage: "截屏已刷新，已复制到剪贴板")
+            } catch {
+                guard let window, window.isVisible else {
+                    return
+                }
+                showToast("刷新截屏失败：\(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    // 底部状态保留结果，浮层只做短暂提示，复制失败不会误报成功。
+    private func showToast(_ message: String, isError: Bool = false) {
+        feedback = message
+        toastIsError = isError
+        withAnimation { toastMessage = message }
+        toastRevision += 1
     }
 
     private func requestZoom(_ action: ScreenshotZoomAction) {
@@ -1055,26 +1173,38 @@ private struct ScreenshotPreview: View {
 
     // 复制原始 PNG，并附带 TIFF 以兼容常用聊天和文档应用。
     private func copyImage() {
+        copyImage(successMessage: "已复制图片到剪贴板")
+    }
+
+    // 自动复制和手动复制共用写入逻辑，只有写入成功才显示成功 toast。
+    private func copyImage(successMessage: String) {
         let item = NSPasteboardItem()
         item.setData(data, forType: .png)
-        if let tiff = NSImage(data: data)?.tiffRepresentation {
+        if let tiff = image.tiffRepresentation {
             item.setData(tiff, forType: .tiff)
         }
         NSPasteboard.general.clearContents()
-        feedback = NSPasteboard.general.writeObjects([item]) ? "已复制图片" : "复制失败，请重试"
+        let copied = NSPasteboard.general.writeObjects([item])
+        showToast(copied ? successMessage : "复制失败，请重试", isError: !copied)
     }
 
     // 原生保存面板负责路径选择和覆盖确认，取消不会写入文件。
     private func saveImage() {
-        guard window.attachedSheet == nil else { return }
+        guard let window, window.attachedSheet == nil else {
+            return
+        }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.png]
         panel.nameFieldStringValue = filename
         panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        // 保存使用点击时的图片，避免后台刷新完成后改变保存面板对应的内容。
+        let imageData = data
         panel.beginSheetModal(for: window) { response in
-            guard response == .OK, let url = panel.url else { return }
+            guard response == .OK, let url = panel.url else {
+                return
+            }
             do {
-                try data.write(to: url, options: .atomic)
+                try imageData.write(to: url, options: .atomic)
                 feedback = "已保存：\(url.lastPathComponent)"
             } catch {
                 let alert = NSAlert()
@@ -1092,6 +1222,8 @@ private struct ScreenshotCanvas: NSViewRepresentable {
     let zoomRevision: Int
     let zoomAction: ScreenshotZoomAction
     let zoomChanged: (Double) -> Void
+    // 画布拥有焦点时也将刷新交给预览，避免落到主工作区的 Run 快捷键。
+    let refresh: () -> Void
     let copy: () -> Void
     let save: () -> Void
     let close: () -> Void
@@ -1104,7 +1236,14 @@ private struct ScreenshotCanvas: NSViewRepresentable {
     }
 
     func updateNSView(_ view: ScreenshotCanvasView, context: Context) {
+        // 刷新后同步原生画布；适应模式重新计算尺寸，手动缩放保留当前视角。
+        if view.image !== image {
+            view.image = image
+            view.needsLayout = true
+            view.needsDisplay = true
+        }
         view.zoomChanged = zoomChanged
+        view.refreshScreenshot = refresh
         view.copyImage = copy
         view.saveImage = save
         view.closePreview = close
@@ -1120,6 +1259,7 @@ private struct ScreenshotCanvas: NSViewRepresentable {
 private final class ScreenshotCanvasView: NSView {
     var image: NSImage?
     var zoomChanged: ((Double) -> Void)?
+    var refreshScreenshot: (() -> Void)?
     var copyImage: (() -> Void)?
     var saveImage: (() -> Void)?
     var closePreview: (() -> Void)?
@@ -1204,6 +1344,11 @@ private final class ScreenshotCanvasView: NSView {
     // 画布获得焦点后仍将图片操作交给预览，不触发主窗口日志快捷键。
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command {
+            // 刷新中的重复快捷键也在预览内消费，不触发主窗口构建。
+            if event.charactersIgnoringModifiers == "r" {
+                refreshScreenshot?()
+                return true
+            }
             if event.charactersIgnoringModifiers == "c" {
                 copyImage?()
                 return true
