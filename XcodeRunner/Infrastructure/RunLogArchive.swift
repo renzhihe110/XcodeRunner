@@ -38,17 +38,35 @@ struct ArchivedLogPage: Sendable {
     let hasMore: Bool
 }
 
-// 单串行队列保证 begin/append/finish 顺序；内存预算限制慢磁盘时的待写数据。
+// 锁保护待写批次和预算，串行队列独占编码与文件句柄；正在写入的批次也计入预算。
 final class RunLogArchive: @unchecked Sendable {
     let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("XcodeRunner/RunLogs", isDirectory: true)
     private let queue = DispatchQueue(label: "com.renzhihe.XcodeRunner.log-archive", qos: .utility)
     private let budgetLock = NSLock()
     private var pendingBytes = 0
-    private var rejectedRuns: Set<UUID> = []
+    private var pendingBatches: [UUID: PendingBatch] = [:]
+    private var failedRuns: Set<UUID> = []
+    private var overflowReportedRuns: Set<UUID> = []
+    private var scheduledFlushID: UUID?
+    private var scheduledFlushIsImmediate = false
+    private let pendingByteLimit = 16 * 1024 * 1024
+    private let batchByteLimit = 256 * 1024
     private var writers: [UUID: Writer] = [:]
     private var viewedID: UUID?
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
+
+    // 在采集线程只保留原始值，构建日志的序号与 JSON 编码仍由写入队列负责。
+    private enum PendingLog {
+        case runtime(RuntimeLogEntry)
+        case build(String, Date)
+    }
+
+    private struct PendingBatch {
+        var logs: [PendingLog] = []
+        var bytes = 0
+        var overflowed = false
+    }
 
     private final class Writer {
         var run: ArchivedRun
@@ -56,6 +74,8 @@ final class RunLogArchive: @unchecked Sendable {
         let runtime: FileHandle
         let onError: @Sendable (String) -> Void
         var buildSequence: UInt64 = 0
+        // 部分日志丢失只保留警告；实际文件错误才禁止后续写入。
+        var hasWriteFailure = false
 
         init(run: ArchivedRun, build: FileHandle, runtime: FileHandle, onError: @escaping @Sendable (String) -> Void) {
             self.run = run
@@ -67,6 +87,8 @@ final class RunLogArchive: @unchecked Sendable {
 
     func begin(_ run: ArchivedRun, onError: @escaping @Sendable (String) -> Void) {
         queue.async {
+            // 文件创建期间采集到的日志留在待写队列，初始化完成后统一处理。
+            defer { self.flushPending() }
             do {
                 try self.prepareDirectory()
                 let folder = self.folder(run.id)
@@ -86,6 +108,9 @@ final class RunLogArchive: @unchecked Sendable {
                 if let writer = self.writers[run.id] {
                     self.fail(writer, message: message)
                 } else {
+                    self.budgetLock.lock()
+                    self.failedRuns.insert(run.id)
+                    self.budgetLock.unlock()
                     var failed = run
                     failed.archiveError = message
                     failed.endedAt = Date()
@@ -98,74 +123,131 @@ final class RunLogArchive: @unchecked Sendable {
     }
 
     func appendRuntime(_ entry: RuntimeLogEntry, runID: UUID) {
-        enqueue(runID: runID, bytes: entry.message.utf8.count + entry.subsystem.utf8.count + entry.category.utf8.count + entry.process.utf8.count + entry.thread.utf8.count + 1024) { writer in
-            try self.write([entry], to: writer.runtime)
-        }
+        enqueue(.runtime(entry), runID: runID, bytes: entry.message.utf8.count + entry.subsystem.utf8.count + entry.category.utf8.count + entry.process.utf8.count + entry.thread.utf8.count + 1024)
     }
 
     func appendBuild(_ lines: [String], runID: UUID) {
         let timestamp = Date()
-        enqueue(runID: runID, bytes: lines.reduce(0) { $0 + $1.utf8.count + 1024 }) { writer in
-            let entries = lines.map { line in
-                writer.buildSequence += 1
-                return RuntimeLogEntry(id: writer.buildSequence, timestamp: timestamp, level: .unknown, source: .system, subsystem: "", category: "", process: writer.run.projectName, thread: "", message: line)
-            }
-            try self.write(entries, to: writer.build)
+        for line in lines {
+            enqueue(.build(line, timestamp), runID: runID, bytes: line.utf8.count + 1024)
         }
     }
 
-    // 入队前预留内存；超限后明确标记本轮保存不完整，实时显示不受影响。
-    private func enqueue(runID: UUID, bytes: Int, write: @escaping @Sendable (Writer) throws -> Void) {
+    // 超限只拒绝当前记录，后续记录重新检查预算；每轮只报告一次缺失，避免警告挤满队列。
+    private func enqueue(_ log: PendingLog, runID: UUID, bytes: Int) {
         budgetLock.lock()
-        if rejectedRuns.contains(runID) {
+        defer { budgetLock.unlock() }
+        if failedRuns.contains(runID) {
+            return
+        }
+        if pendingBytes + bytes <= pendingByteLimit {
+            pendingBatches[runID, default: PendingBatch()].logs.append(log)
+            pendingBatches[runID, default: PendingBatch()].bytes += bytes
+            pendingBytes += bytes
+        } else if overflowReportedRuns.insert(runID).inserted {
+            pendingBatches[runID, default: PendingBatch()].overflowed = true
+        } else if pendingBatches.isEmpty {
+            return
+        }
+        // 小流量最多合并 50 ms，达到 256 KiB 提前刷新；令牌使旧定时回调失效。
+        let immediate = pendingBytes >= batchByteLimit
+        if scheduledFlushID == nil || (immediate && !scheduledFlushIsImmediate) {
+            let id = UUID()
+            scheduledFlushID = id
+            scheduledFlushIsImmediate = immediate
+            if immediate {
+                queue.async { self.flushPending(expectedID: id) }
+            } else {
+                queue.asyncAfter(deadline: .now() + .milliseconds(50)) { self.flushPending(expectedID: id) }
+            }
+        }
+    }
+
+    // 取出已初始化作业的整批数据，释放锁后再编码和写盘，写完后才归还预算。
+    private func flushPending(expectedID: UUID? = nil) {
+        budgetLock.lock()
+        if let expectedID, scheduledFlushID != expectedID {
             budgetLock.unlock()
             return
         }
-        let accepted = pendingBytes + bytes <= 16 * 1024 * 1024
-        if accepted {
-            pendingBytes += bytes
-        } else {
-            rejectedRuns.insert(runID)
+        var batches: [UUID: PendingBatch] = [:]
+        for id in Array(pendingBatches.keys) {
+            // 其他作业的 begin 可能仍在队列中，不能提前取走它们的日志。
+            if writers[id] != nil || failedRuns.contains(id) {
+                batches[id] = pendingBatches.removeValue(forKey: id)
+            }
         }
+        scheduledFlushID = nil
+        scheduledFlushIsImmediate = false
         budgetLock.unlock()
-        // 拒绝的日志不被队列闭包捕获，避免积压保护本身继续保留大块正文。
-        guard accepted else {
-            queue.async {
-                if let writer = self.writers[runID], writer.run.archiveError == nil {
-                    self.fail(writer, message: "磁盘写入积压超过 16 MiB，本轮历史日志保存不完整；实时显示不受影响。")
-                }
+        for id in Array(batches.keys) {
+            guard let batch = batches.removeValue(forKey: id) else {
+                continue
             }
-            return
-        }
-        queue.async {
             defer {
-                self.budgetLock.lock()
-                self.pendingBytes -= bytes
-                self.budgetLock.unlock()
+                budgetLock.lock()
+                pendingBytes -= batch.bytes
+                budgetLock.unlock()
             }
-            guard let writer = self.writers[runID], writer.run.archiveError == nil else { return }
+            guard let writer = writers[id], !writer.hasWriteFailure else {
+                continue
+            }
             do {
-                try write(writer)
+                if batch.overflowed {
+                    let message = "日志写入积压超过 16 MiB，部分日志未保存；队列腾出空间后自动继续保存，实时显示不受影响。"
+                    writer.run.archiveError = message
+                    try save(writer.run)
+                    writer.onError(message)
+                }
+                try write(batch.logs, to: writer)
             } catch {
-                self.fail(writer, message: "日志写入失败：\(error.localizedDescription)。本轮历史日志可能不完整。")
+                fail(writer, message: "日志写入失败：\(error.localizedDescription)。本轮历史日志可能不完整。")
             }
         }
     }
 
-    private func write(_ entries: [RuntimeLogEntry], to handle: FileHandle) throws {
-        var data = Data()
-        for entry in entries {
-            data.append(try encoder.encode(entry))
-            data.append(10)
+    // 构建与运行日志各自保持顺序，合并成连续 JSONL 数据后写入，减少系统调用。
+    private func write(_ logs: [PendingLog], to writer: Writer) throws {
+        var runtimeData = Data()
+        var buildData = Data()
+        for log in logs {
+            switch log {
+            case let .runtime(entry):
+                try append(entry, to: &runtimeData, handle: writer.runtime)
+            case let .build(line, timestamp):
+                writer.buildSequence += 1
+                let entry = RuntimeLogEntry(id: writer.buildSequence, timestamp: timestamp, level: .unknown, source: .system, subsystem: "", category: "", process: writer.run.projectName, thread: "", message: line)
+                try append(entry, to: &buildData, handle: writer.build)
+            }
         }
-        try handle.write(contentsOf: data)
+        if !runtimeData.isEmpty {
+            try writer.runtime.write(contentsOf: runtimeData)
+        }
+        if !buildData.isEmpty {
+            try writer.build.write(contentsOf: buildData)
+        }
+    }
+
+    // 单次写入在完整记录边界切分，避免高流量时编码缓冲随整批数据无限增长。
+    private func append(_ entry: RuntimeLogEntry, to data: inout Data, handle: FileHandle) throws {
+        data.append(try encoder.encode(entry))
+        data.append(10)
+        if data.count >= batchByteLimit {
+            try handle.write(contentsOf: data)
+            data.removeAll(keepingCapacity: true)
+        }
     }
 
     func finish(_ id: UUID, status: String) {
         queue.async {
-            self.budgetLock.lock()
-            self.rejectedRuns.remove(id)
-            self.budgetLock.unlock()
+            // 尾批次可能还在等待合并定时器，必须先落盘再关闭本轮文件。
+            self.flushPending()
+            defer {
+                self.budgetLock.lock()
+                self.failedRuns.remove(id)
+                self.overflowReportedRuns.remove(id)
+                self.budgetLock.unlock()
+            }
             guard let writer = self.writers[id] else { return }
             writer.run.endedAt = Date()
             writer.run.status = status
@@ -188,6 +270,10 @@ final class RunLogArchive: @unchecked Sendable {
     }
 
     private func fail(_ writer: Writer, message: String) {
+        writer.hasWriteFailure = true
+        budgetLock.lock()
+        failedRuns.insert(writer.run.id)
+        budgetLock.unlock()
         writer.run.archiveError = message
         try? save(writer.run)
         writer.onError(message)
@@ -196,12 +282,16 @@ final class RunLogArchive: @unchecked Sendable {
     // 退出时即使没有运行中的设备任务，也要等待已排队的写入与收尾。
     func drain() async {
         await withCheckedContinuation { continuation in
-            queue.async { continuation.resume() }
+            queue.async {
+                self.flushPending()
+                continuation.resume()
+            }
         }
     }
 
     func history() async throws -> [ArchivedRun] {
         try await perform {
+            self.flushPending()
             try self.prepareDirectory()
             try self.cleanUp()
             return try self.records()
@@ -215,6 +305,7 @@ final class RunLogArchive: @unchecked Sendable {
     // 固定本次读取的文件长度；全文扫描在独立任务执行，不占用实时日志写入队列。
     func page(runID: UUID, kind: ArchivedLogKind, offset: UInt64, query: String) async throws -> ArchivedLogPage {
         let snapshot = try await perform {
+            self.flushPending()
             let url = self.folder(runID).appendingPathComponent(kind.filename)
             try self.requireRegularFile(url)
             let handle = try FileHandle(forReadingFrom: url)
