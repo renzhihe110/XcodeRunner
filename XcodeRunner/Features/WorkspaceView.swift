@@ -163,12 +163,35 @@ private struct ProjectTabButton: View {
         // 工程选中态使用独立的浅蓝底与深蓝文字，避免影响主题按钮和过滤历史。
         HStack(spacing: 11) {
             Image(systemName: "a.square").font(.system(size: 21, weight: .light)).foregroundStyle(selected ? RunnerPalette.accent : RunnerPalette.secondary)
-            if editingTitle { TextField("工程标题", text: $titleDraft).textFieldStyle(.plain).focused($titleFocused).onSubmit { finishEditing() }.onExitCommand { editingTitle = false; titleFocused = false }.onChange(of: titleFocused) { _, focused in if !focused { finishEditing() } }.accessibilityLabel("编辑 Tab 标题") } else { Text(tab.displayTitle).lineLimit(1).truncationMode(.tail).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle()).onTapGesture(count: 2) { workspace.selectTab(tab.id); titleDraft = tab.displayTitle; editingTitle = true; titleFocused = true }.onTapGesture { workspace.selectTab(tab.id) } }
+            // 项目名与分支共用标题区域，长分支截断后仍可通过悬停读取全文。
+            VStack(alignment: .leading, spacing: 2) {
+                if editingTitle {
+                    TextField("工程标题", text: $titleDraft).textFieldStyle(.plain).focused($titleFocused).onSubmit { finishEditing() }.onExitCommand { editingTitle = false; titleFocused = false }.onChange(of: titleFocused) { _, focused in
+                        if !focused {
+                            finishEditing()
+                        }
+                    }.accessibilityLabel("编辑 Tab 标题")
+                } else {
+                    Text(tab.displayTitle).lineLimit(1).truncationMode(.tail).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle()).onTapGesture(count: 2) {
+                        workspace.selectTab(tab.id)
+                        titleDraft = tab.displayTitle
+                        editingTitle = true
+                        titleFocused = true
+                    }.onTapGesture {
+                        workspace.selectTab(tab.id)
+                    }
+                }
+                if let branch = tab.gitBranchLabel {
+                    Text(branch).font(.system(size: 10)).foregroundStyle(selected ? RunnerPalette.activeTabText.opacity(0.75) : RunnerPalette.secondary).lineLimit(1).truncationMode(.tail).help(branch).accessibilityLabel("Git 分支：\(branch)")
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
             Circle().fill(tab.displayStatusColor).frame(width: 8, height: 8)
             Text(tab.displayStatus).foregroundStyle(RunnerPalette.secondary).fixedSize()
-        }.foregroundStyle(selected ? RunnerPalette.activeTabText : RunnerPalette.text).padding(.horizontal, 14).frame(width: tab.displayTitle.count > 14 ? 260 : 222, height: 42).background(selected ? RunnerPalette.activeTabBackground : RunnerPalette.chrome, in: UnevenRoundedRectangle(topLeadingRadius: 7, topTrailingRadius: 7)).overlay(alignment: .bottom) { (selected ? RunnerPalette.accent : RunnerPalette.border).frame(height: selected ? 2 : 1) }.contentShape(Rectangle()).onTapGesture { if !editingTitle { workspace.selectTab(tab.id) } }.accessibilityElement(children: .contain).accessibilityLabel("选择工程：\(tab.displayTitle)").help("\(tab.displayTitle)\n\(tab.container.url.path)").onHover { hovering = $0 }.contextMenu { Button("关闭") { workspace.closeTab(tab.id) }.disabled(tab.isBusy || tab.isRefreshingSession); if tab.isBusy { Text("请先停止当前任务，再关闭项目") } }.overlay(alignment: .topTrailing) {
+        }.foregroundStyle(selected ? RunnerPalette.activeTabText : RunnerPalette.text).padding(.horizontal, 14).frame(width: tab.displayTitle.count > 14 ? 260 : 222, height: 42).background(selected ? RunnerPalette.activeTabBackground : RunnerPalette.chrome, in: UnevenRoundedRectangle(topLeadingRadius: 7, topTrailingRadius: 7)).overlay(alignment: .bottom) { (selected ? RunnerPalette.accent : RunnerPalette.border).frame(height: selected ? 2 : 1) }.contentShape(Rectangle()).onTapGesture { if !editingTitle { workspace.selectTab(tab.id) } }.accessibilityElement(children: .contain).accessibilityLabel("选择工程：\(tab.displayTitle)").help([tab.displayTitle, tab.gitBranchLabel, tab.container.url.path].compactMap { $0 }.joined(separator: "\n")).onHover { hovering = $0 }.contextMenu { Button("关闭") { workspace.closeTab(tab.id) }.disabled(tab.isBusy || tab.isRefreshingSession); if tab.isBusy { Text("请先停止当前任务，再关闭项目") } }.overlay(alignment: .topTrailing) {
             if hovering && !tab.isBusy && !editingTitle { Button { workspace.closeTab(tab.id) } label: { Image(systemName: "xmark").font(.system(size: 8)).padding(4).background(RunnerPalette.chrome, in: Circle()) }.buttonStyle(.plain).offset(x: -2, y: 1).accessibilityLabel("关闭工程：\(tab.displayTitle)") }
         }.onChange(of: selected) { _, selected in if !selected { finishEditing() } }.onDisappear { finishEditing() }
+        // 刷新生命周期绑定 Tab，持续跟随外部切分支且不阻塞界面。
+        .task(id: tab.id) { await workspace.monitorGitBranch(tab.id) }
     }
     // Esc 先撤销编辑标记，随后的失焦不会误保存草稿。
     private func finishEditing() { guard editingTitle else { return }; editingTitle = false; titleFocused = false; workspace.renameTab(tab.id, title: titleDraft) }

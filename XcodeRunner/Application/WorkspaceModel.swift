@@ -48,6 +48,8 @@ final class ProjectTabModel: ObservableObject, Identifiable {
     @Published var buildSummary: BuildSummary?
     // 查找仅标记过滤结果，独立于过滤文本与用户选区；按日志 ID 保存当前命中。
     @Published var customTitle: String?
+    // 分支仅作为实时展示状态，不写入项目标题或持久化配置。
+    @Published var gitBranchLabel: String?
     @Published var findText = "" { didSet { if findText != oldValue { rebuildFindMatches() } } }
     @Published var showsFindBar = false { didSet { if showsFindBar != oldValue { rebuildFindMatches() } } }
     @Published private(set) var findMatchIDs: [UInt64] = []
@@ -351,6 +353,50 @@ final class WorkspaceModel: ObservableObject {
             throw NSError(domain: "XcodeRunner", code: Int(result.exitCode), userInfo: [NSLocalizedDescriptionKey: "无法截取 \(destination.name) 的屏幕。请确认设备已启动、解锁并连接。\n" + String((result.stderrText + result.stdoutText).suffix(2_000))])
         }
         return (data: try Data(contentsOf: url), filename: url.lastPathComponent)
+    }
+
+    // 每个 Tab 独立刷新，SwiftUI 在关闭 Tab 时取消任务；Git 自行处理子目录和 worktree。
+    func monitorGitBranch(_ tabID: ProjectID) async {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--design-preview") {
+            return
+        }
+        #endif
+        guard let tab = tab(for: tabID) else {
+            return
+        }
+        let directory = tab.container.url.deletingLastPathComponent()
+        while !Task.isCancelled {
+            var label: String?
+            do {
+                let spec = CommandSpec(id: ExecutionID(), label: "Read Git branch", executableURL: URL(fileURLWithPath: "/usr/bin/git"), arguments: ["-C", directory.path, "symbolic-ref", "--quiet", "--short", "HEAD"], environment: CommandEnvironment.make(), currentDirectoryURL: directory)
+                let result = try await supervisor.run(spec)
+                if result.exitCode == 0 {
+                    label = result.stdoutText.trimmingCharacters(in: .newlines)
+                } else if result.exitCode == 1 {
+                    // 游离 HEAD 展示短提交号；非仓库及读取失败均隐藏，不影响运行状态。
+                    try Task.checkCancellation()
+                    let commitSpec = CommandSpec(id: ExecutionID(), label: "Read detached Git HEAD", executableURL: URL(fileURLWithPath: "/usr/bin/git"), arguments: ["-C", directory.path, "rev-parse", "--short", "HEAD"], environment: CommandEnvironment.make(), currentDirectoryURL: directory)
+                    let commit = try await supervisor.run(commitSpec)
+                    if commit.exitCode == 0 {
+                        label = "游离 · " + commit.stdoutText.trimmingCharacters(in: .newlines)
+                    }
+                }
+            } catch {
+                label = nil
+            }
+            guard !Task.isCancelled else {
+                return
+            }
+            if tab.gitBranchLabel != label {
+                tab.gitBranchLabel = label
+            }
+            do {
+                try await Task.sleep(for: .seconds(2))
+            } catch {
+                return
+            }
+        }
     }
 
     func openProjectInXcode(_ tabID: ProjectID) { guard let tab = tab(for: tabID) else { return }; Task { do { guard let applicationURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.dt.Xcode") else { throw NSError(domain: "XcodeRunner", code: 1, userInfo: [NSLocalizedDescriptionKey: "未找到 Xcode，请先安装 Xcode。"]) }; try await NSWorkspace.shared.open([tab.container.url], withApplicationAt: applicationURL, configuration: NSWorkspace.OpenConfiguration()) } catch { let alert = NSAlert(); alert.messageText = "无法使用 Xcode 打开工程"; alert.informativeText = error.localizedDescription; alert.alertStyle = .warning; alert.runModal() } } }
