@@ -23,6 +23,8 @@ final class ProjectTabModel: ObservableObject, Identifiable {
     @Published var statusMessage = "正在读取工程…"
     // 弹窗关闭后仍保留本轮错误，供会话详情追查。
     @Published var lastRunError: String?
+    // 磁盘保存异常独立展示，不覆盖设备运行结果。
+    @Published var logArchiveError: String?
     @Published var errorMessage: String? {
         didSet {
             if let errorMessage {
@@ -261,6 +263,10 @@ final class WorkspaceModel: ObservableObject {
     private var screenshotPreview: ScreenshotPreviewController?
     // 一个工作区只允许一段网络录制，关闭面板后仍由退出流程管理。
     let networkCapture = NetworkCaptureModel()
+    // 历史窗口独立于实时 Tab，关闭或查看历史均不改变采集状态。
+    let logArchive = RunLogArchive()
+    @Published var showsLogHistory = false
+    @Published var logHistoryError: String?
     private let supervisor = CommandSupervisor()
     private lazy var toolchainGate = ToolchainGate(supervisor: supervisor)
     private lazy var inspector = ProjectInspector(supervisor: supervisor)
@@ -275,6 +281,13 @@ final class WorkspaceModel: ObservableObject {
         if ProcessInfo.processInfo.arguments.contains("--design-preview") { loadDesignPreview(); return }
         #endif
         restoreWorkspace()
+        Task {
+            do {
+                _ = try await logArchive.history()
+            } catch {
+                logHistoryError = "历史日志读取或自动清理失败：\(error.localizedDescription)"
+            }
+        }
     }
 
     var selectedTab: ProjectTabModel? {
@@ -734,6 +747,7 @@ final class WorkspaceModel: ObservableObject {
         for tab in tabs { tab.isRestarting = false }
         let activeTabIDs = tabs.filter(\.isBusy).map(\.id)
         for tabID in activeTabIDs { await stopActiveJob(tabID, finalOutcome: .cancelled) }
+        await logArchive.drain()
     }
 
     func clearRuntimeLogs(_ tabID: ProjectID) {
@@ -762,6 +776,17 @@ final class WorkspaceModel: ObservableObject {
         tab.showBuildSummary = true
         let job = ActiveJob(id: JobID(), generation: tab.generation, container: tab.container, scheme: context.scheme, configuration: context.configuration, destination: context.destination, bundleIdentifier: quickRestartApplication?.bundleIdentifier, processIdentifier: nil, physicalOwnership: nil)
         tab.activeJob = job
+        // 每次实际创建的运行作业单独建档；清空和内存淘汰不影响历史文件。
+        tab.logArchiveError = nil
+        let archivedRun = ArchivedRun(id: job.id.rawValue, projectName: tab.displayTitle, projectPath: tab.container.url.path, scheme: job.scheme, configuration: job.configuration, deviceName: job.destination.name, operation: launchInstalled ? "直接启动" : (quickRestartApplication == nil ? "Run" : "快速重启"), startedAt: tab.runStartedAt ?? Date(), ownerPID: ProcessInfo.processInfo.processIdentifier, status: "运行中")
+        logArchive.begin(archivedRun) { [weak self, weak tab] message in
+            Task { @MainActor in
+                self?.logHistoryError = message
+                if tab?.generation == job.generation {
+                    tab?.logArchiveError = message
+                }
+            }
+        }
         tab.buildProgress = nil
         tab.runPhase = .preflighting
         tab.runOutcome = nil
@@ -1187,6 +1212,7 @@ final class WorkspaceModel: ObservableObject {
         tab.runOutcome = stopError == nil ? finalOutcome : .failed
         tab.errorMessage = stopError?.localizedDescription
         tab.statusMessage = stopError == nil ? (finalOutcome == .cancelled ? "已取消" : "已停止，可以重新运行") : "停止未确认 · \(stopError?.localizedDescription ?? "未知错误")"
+        logArchive.finish(job.id.rawValue, status: tab.statusMessage)
     }
 
     private func failJob(tabID: ProjectID, job: ActiveJob, error: Error, startedAt: Date) async {
@@ -1219,6 +1245,7 @@ final class WorkspaceModel: ObservableObject {
         // 构建成功摘要可能已自动隐藏，后续安装或运行失败仍需显示错误摘要。
         tab.showBuildSummary = true
         tab.buildSummary = BuildSummary(outcome: .failed, duration: Date().timeIntervalSince(startedAt), lineCount: tab.buildLines.count, title: "运行失败", completedAt: Date())
+        logArchive.finish(job.id.rawValue, status: "失败：\(tab.lastRunError ?? error.localizedDescription)")
     }
 
     private func stopOwnedApplication(tab: ProjectTabModel, job: ActiveJob) async -> Error? {
@@ -1314,6 +1341,7 @@ final class WorkspaceModel: ObservableObject {
         tab.runEndedAt = Date()
         tab.runOutcome = state == .exited ? .succeeded : .failed
         tab.statusMessage = message
+        logArchive.finish(job.id.rawValue, status: message)
     }
 
     private func loadMetadata(for tabID: ProjectID) async {
@@ -1369,6 +1397,7 @@ final class WorkspaceModel: ObservableObject {
         guard let tab = tab(for: tabID), tab.activeJob?.id == job.id, tab.activeJob?.generation == job.generation else { return }
         let prefix = stream == .stderr ? "stderr │ " : ""
         let boundedLines = lines.filter { !$0.isEmpty }.map { Self.boundedText(prefix + $0, maximumBytes: 64 * 1_024) }
+        logArchive.appendBuild(boundedLines, runID: job.id.rawValue)
         tab.appendBuildDiagnostics(boundedLines, firstLine: tab.droppedBuildLineCount + tab.buildLines.count)
         tab.buildLines.append(contentsOf: boundedLines)
         tab.buildPayloadBytes += boundedLines.reduce(0) { $0 + $1.utf8.count }
@@ -1398,6 +1427,10 @@ final class WorkspaceModel: ObservableObject {
 
     private func appendRuntimeEntry(_ entry: RuntimeLogEntry, to tab: ProjectTabModel) {
         let boundedEntry = RuntimeLogEntry(id: entry.id, timestamp: entry.timestamp, level: entry.level, source: entry.source, subsystem: Self.boundedText(entry.subsystem, maximumBytes: 8 * 1_024), category: Self.boundedText(entry.category, maximumBytes: 8 * 1_024), process: Self.boundedText(entry.process, maximumBytes: 8 * 1_024), thread: Self.boundedText(entry.thread, maximumBytes: 8 * 1_024), message: Self.boundedText(entry.message, maximumBytes: 64 * 1_024))
+        // 保存采集入口的记录，不等待 UI 发布，确保清空待发布队列也不丢磁盘日志。
+        if let job = tab.activeJob {
+            logArchive.appendRuntime(boundedEntry, runID: job.id.rawValue)
+        }
         tab.pendingRuntimeLogs.append(boundedEntry)
         tab.pendingRuntimePayloadBytes += Self.runtimePayloadSize(boundedEntry)
         tab.nextLogSequence += 1

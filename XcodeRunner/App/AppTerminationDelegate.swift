@@ -8,7 +8,8 @@ final class AppTerminationDelegate: NSObject, NSApplicationDelegate {
     private var terminationInProgress = false
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let workspace, workspace.hasActiveJobs else { return .terminateNow }
+        // 空闲时也可能有最后一批日志正在写盘，统一等待后台队列排空。
+        guard let workspace else { return .terminateNow }
         guard !terminationInProgress else { return .terminateLater }
         terminationInProgress = true
         Task { [weak self] in

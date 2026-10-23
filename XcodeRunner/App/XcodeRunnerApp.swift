@@ -30,6 +30,8 @@ struct XcodeRunnerApp: App {
             // 同时支持加号与无需 Shift 的等号键，每次调整一磅并限制可读字号范围。
             CommandMenu("日志") { Button("放大日志字体") { logFontSize = min(32, logFontSize + 1) }.keyboardShortcut("+", modifiers: .command).disabled(logFontSize >= 32); Button("放大日志字体（等号键）") { logFontSize = min(32, logFontSize + 1) }.keyboardShortcut("=", modifiers: .command).disabled(logFontSize >= 32); Button("缩小日志字体") { logFontSize = max(8, logFontSize - 1) }.keyboardShortcut("-", modifiers: .command).disabled(logFontSize <= 8) }
             CommandGroup(after: .newItem) {
+                // 无工程时也能从菜单打开历史记录。
+                Button("历史日志…") { workspace.showsLogHistory = true }
                 Button("打开工程…") { workspace.chooseAndOpenProject() }
                     .keyboardShortcut("o", modifiers: [.command])
             }

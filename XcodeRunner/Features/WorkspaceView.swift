@@ -13,8 +13,20 @@ struct WorkspaceView: View {
     var body: some View {
         VStack(spacing: 0) {
             ProjectTabBar()
+            // 保存失败不打断运行，用独立提示保留排查入口。
+            if let error = workspace.logHistoryError {
+                HStack {
+                    Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(RunnerPalette.warning)
+                    Spacer()
+                    Button("历史日志") { workspace.showsLogHistory = true }
+                    Button("关闭提示") { workspace.logHistoryError = nil }
+                }.padding(8)
+            }
             if let tab = workspace.selectedTab { ProjectWorkspace(tab: tab).id(tab.id) } else { EmptyWorkspaceView() }
         }.font(.system(size: 13)).foregroundStyle(RunnerPalette.text).background(RunnerPalette.window).background(WindowChrome(controls: windowControls)).environmentObject(windowControls).focusedSceneValue(\.runnerWindowControls, windowControls).ignoresSafeArea(.container, edges: .top).onAppear { windowControls.workspace = workspace }.dropDestination(for: URL.self) { urls, _ in workspace.openDroppedProjects(urls); return !urls.isEmpty } isTargeted: { isDropTarget = $0 }.overlay { if isDropTarget { RoundedRectangle(cornerRadius: 8).stroke(RunnerPalette.teal, lineWidth: 3).overlay { Label("松开以打开 Xcode 工程", systemImage: "plus.square.on.square").padding(18).background(RunnerPalette.chrome, in: RoundedRectangle(cornerRadius: 10)) }.allowsHitTesting(false) } }.onDisappear { workspace.stopAll() }
+        .sheet(isPresented: $workspace.showsLogHistory) {
+            LogHistoryView(archive: workspace.logArchive)
+        }
     }
 }
 
@@ -111,7 +123,10 @@ private struct ProjectTabBar: View {
                 ForEach(workspace.tabs) { tab in ProjectTabButton(tab: tab, selected: tab.id == workspace.selectedTabID).id(tab.id) }
                 Button { workspace.chooseAndOpenProject() } label: { Image(systemName: "plus").font(.system(size: 21, weight: .light)).frame(width: 42, height: 36).runnerBorder() }.buttonStyle(.plain).accessibilityLabel("打开工程")
             }.padding(.trailing, 14).onGeometryChange(for: CGRect.self) { $0.frame(in: .named("runner-titlebar")) } action: { buttonFrame = $0 }
-        }.onChange(of: workspace.selectedTabID) { _, id in if let id { proxy.scrollTo(id) } }.onAppear { if let id = workspace.selectedTabID { proxy.scrollTo(id) } } }.padding(.leading, 110).frame(height: 55).background(RunnerPalette.tabs).coordinateSpace(name: "runner-titlebar").overlay { TitlebarInteraction(controls: windowControls, buttonFrame: buttonFrame) }.layoutPriority(1); RunnerCPUUsageView().padding(.leading, 12); RunnerThemePicker().padding(.horizontal, 14) }.frame(height: 55).background(RunnerPalette.tabs).overlay(alignment: .bottom) { RunnerPalette.border.frame(height: 1) }
+        }.onChange(of: workspace.selectedTabID) { _, id in if let id { proxy.scrollTo(id) } }.onAppear { if let id = workspace.selectedTabID { proxy.scrollTo(id) } } }.padding(.leading, 110).frame(height: 55).background(RunnerPalette.tabs).coordinateSpace(name: "runner-titlebar").overlay { TitlebarInteraction(controls: windowControls, buttonFrame: buttonFrame) }.layoutPriority(1)
+            // 历史入口保留图文的固有宽度，避免被高优先级项目滚动区压缩并挤偏图标。
+            Button { workspace.showsLogHistory = true } label: { Label("历史日志", systemImage: "clock.arrow.circlepath").labelStyle(.titleAndIcon).fixedSize().frame(height: 30) }.buttonStyle(.plain).padding(.horizontal, 12).help("查看每次运行自动保存的构建和运行日志")
+            RunnerCPUUsageView().padding(.leading, 12); RunnerThemePicker().padding(.horizontal, 14) }.frame(height: 55).background(RunnerPalette.tabs).overlay(alignment: .bottom) { RunnerPalette.border.frame(height: 1) }
     }
 }
 
@@ -182,7 +197,8 @@ private struct ProjectTabButton: View {
                     }
                 }
                 if let branch = tab.gitBranchLabel {
-                    Text(branch).font(.system(size: 10)).foregroundStyle(selected ? RunnerPalette.activeTabText.opacity(0.75) : RunnerPalette.secondary).lineLimit(1).truncationMode(.tail).help(branch).accessibilityLabel("Git 分支：\(branch)")
+                    // 空间不足时省略分支名前缀，优先保留末尾的版本号或功能名称。
+                    Text(branch).font(.system(size: 10)).foregroundStyle(selected ? RunnerPalette.activeTabText.opacity(0.75) : RunnerPalette.secondary).lineLimit(1).truncationMode(.head).help(branch).accessibilityLabel("Git 分支：\(branch)")
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
             Circle().fill(tab.displayStatusColor).frame(width: 8, height: 8)
@@ -926,7 +942,7 @@ private struct StatusBar: View {
     @ObservedObject var tab: ProjectTabModel
     var body: some View {
         HStack(spacing: 16) {
-            Label("仅保存在内存", systemImage: "plus.circle").foregroundStyle(RunnerPalette.secondary)
+            Label(tab.logArchiveError == nil ? "日志自动保存" : "历史保存不完整", systemImage: tab.logArchiveError == nil ? "internaldrive" : "exclamationmark.triangle").foregroundStyle(tab.logArchiveError == nil ? RunnerPalette.secondary : RunnerPalette.warning).help("每次运行单独保存；历史日志入口可查看最近 40 次。清空只影响实时视图。")
             RunnerPalette.border.frame(width: 1, height: 18)
             Text("显示 \(tab.filteredRuntimeLogs.count.formatted()) / \(tab.runtimeLogs.count.formatted()) 条日志").lineLimit(1).foregroundStyle(RunnerPalette.secondary)
             if tab.droppedRuntimeLogCount > 0 { Text("已淘汰 \(tab.droppedRuntimeLogCount.formatted()) 条").foregroundStyle(RunnerPalette.warning).help("达到缓冲上限后，最早的日志会被淘汰") }
