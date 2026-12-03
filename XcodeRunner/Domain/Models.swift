@@ -21,16 +21,55 @@ struct ExecutionID: RawRepresentable, Codable, Hashable, Sendable {
 
 // MARK: - Project metadata
 
+// 每个标签默认标准 Clean；切换模式只影响下一次清理，不改变已有作业。
+enum BuildCleanMode: String, CaseIterable, Identifiable {
+    case standard
+    case deep
+
+    var id: Self { self }
+    var title: String { self == .standard ? "标准 Clean" : "深度清理" }
+}
+
+// 清理与 Gradle 维护共用独立任务生命周期，不依赖设备运行状态。
+enum ProjectMaintenanceOperation: Equatable {
+    case sync
+    case kill
+    case clean(BuildCleanMode)
+
+    var title: String {
+        switch self {
+        case .sync:
+            return "Gradle 同步"
+        case .kill:
+            return "Kill Gradle"
+        case let .clean(mode):
+            return mode.title
+        }
+    }
+
+    var progressTitle: String {
+        switch self {
+        case .sync:
+            return "同步中"
+        case .kill:
+            return "结束 Gradle"
+        case .clean:
+            return "清理中"
+        }
+    }
+}
+
 enum ProjectContainerKind: String, Codable, Sendable {
     case project
     case workspace
+    case android
 }
 
 struct ProjectContainer: Codable, Hashable, Sendable {
     let id: ProjectID
     let url: URL
     let kind: ProjectContainerKind
-    var displayName: String { url.deletingPathExtension().lastPathComponent }
+    var displayName: String { kind == .android ? url.lastPathComponent : url.deletingPathExtension().lastPathComponent }
     var xcodebuildArguments: [String] { kind == .project ? ["-project", url.path] : ["-workspace", url.path] }
 }
 
@@ -79,20 +118,48 @@ struct SimulatorDestination: Codable, Hashable, Sendable, Identifiable {
 struct PhysicalDeviceDestination: Codable, Hashable, Sendable, Identifiable {
     let id: String
     let name: String
+    // 型号与系统版本仅用于展示，缺失时不影响真机识别与运行门禁。
+    let modelName: String?
+    let systemVersion: String?
     let supportsLaunch: Bool
     let supportsProcessControl: Bool
     let developerModeEnabled: Bool
-    var displayName: String { "\(name) · Physical iOS" }
+    // 真机列表按手机名称、手机型号、系统版本排列，省略未返回的元数据。
+    var displayName: String { [name, modelName, systemVersion.map { "iOS \($0)" }].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ") }
+}
+
+// Android 配置按工程保存；APK 路径相对于 Gradle 根目录，入口留空时解析 Launcher Activity。
+struct AndroidRunConfiguration: Codable, Equatable, Sendable {
+    var task = ":app:assembleDebug"
+    var apkPath = "app/build/outputs/apk/debug/app-debug.apk"
+    var packageName = ""
+    var activity = ""
+    var javaHome = ""
+}
+
+// PID 与内核启动时刻共同识别进程，避免停止 PID 已被复用的其他运行。
+struct AndroidProcessIdentity: Equatable, Sendable {
+    let pid: Int32
+    let startTicks: String
+}
+
+struct AndroidDestination: Hashable, Sendable, Identifiable {
+    let serial: String
+    let name: String
+    var id: String { "android:" + serial }
+    var displayName: String { "\(name) · Android · \(serial)" }
 }
 
 enum RunDestination: Hashable, Sendable, Identifiable {
     case simulator(SimulatorDestination)
     case physical(PhysicalDeviceDestination)
+    case android(AndroidDestination)
 
     var id: String {
         switch self {
         case let .simulator(destination): destination.id
         case let .physical(destination): destination.id
+        case let .android(destination): destination.id
         }
     }
 
@@ -100,6 +167,7 @@ enum RunDestination: Hashable, Sendable, Identifiable {
         switch self {
         case let .simulator(destination): destination.name
         case let .physical(destination): destination.name
+        case let .android(destination): destination.name
         }
     }
 
@@ -107,7 +175,13 @@ enum RunDestination: Hashable, Sendable, Identifiable {
         switch self {
         case let .simulator(destination): destination.displayName
         case let .physical(destination): destination.displayName
+        case let .android(destination): destination.displayName
         }
+    }
+
+    var android: AndroidDestination? {
+        guard case let .android(destination) = self else { return nil }
+        return destination
     }
 
     var simulator: SimulatorDestination? {
@@ -198,6 +272,15 @@ struct ActiveJob: Sendable {
     var bundleIdentifier: String?
     var processIdentifier: Int32?
     var physicalOwnership: PhysicalAppOwnership?
+    var iosCrashLaunch: IOSCrashLaunch? = nil
+    var androidConfiguration: AndroidRunConfiguration? = nil
+    var androidProcess: AndroidProcessIdentity? = nil
+    // 独立日志会话不启动应用，也不取得停止应用的所有权。
+    var androidLogsOnly = false
+    // Kill Gradle 只撤销完整 Run 的构建准备，保留直接启动和日志连接。
+    var androidBuildsWithGradle = false
+    // 点击普通 Run 时保存本轮开关，后续偏好变更只影响下一次 Run。
+    var autoAttachDebugger = false
 }
 
 struct LastSuccessfulInstall: Sendable {
@@ -238,6 +321,85 @@ struct RuntimeLogEntry: Identifiable, Codable, Sendable {
     let process: String
     let thread: String
     let message: String
+    // 保存采集时的包名，切换运行配置后仍按日志原始归属筛选；旧归档允许缺失。
+    var packageName: String? = nil
+    // 旧日志允许没有来源；导出时不使用当前选择的设备猜测原始归属。
+    var fileOrigin: RuntimeLogFileOrigin? = nil
+
+    // iOS 运行日志隐藏未知等级和系统前缀中的进程/线程编号，保留采集原文用于归档。
+    private var usesIOSDisplay: Bool { source != .system && category != "logcat" && packageName == nil }
+    var displayLevel: String { usesIOSDisplay && level == .unknown ? "" : level.rawValue.uppercased() }
+    private static let consoleIdentityPattern = try! NSRegularExpression(pattern: #"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[+-]\d{4})? [^\r\n\[]+)\[\d+:\d+\](?=\s|$)"#)
+    var displayMessage: String {
+        guard usesIOSDisplay else { return message }
+        return Self.consoleIdentityPattern.stringByReplacingMatches(in: message, range: NSRange(message.startIndex..., in: message), withTemplate: "$1")
+    }
+}
+
+
+// 主过滤框的轻量字段查询：不同条件取交集，未识别的内容保留为原有文本搜索。
+struct RuntimeLogQuery {
+    private struct Term {
+        let key: String
+        let value: String
+        let excluded: Bool
+    }
+
+    private static let fieldPattern = try! NSRegularExpression(pattern: #"(?<!\S)(-?)(package|level|tag|message):("[^"]*"|'[^']*'|[^\s"']+)"#, options: .caseInsensitive)
+    private static let priorities = ["verbose": 0, "trace": 0, "v": 0, "debug": 1, "d": 1, "info": 2, "i": 2, "notice": 3, "warning": 4, "warn": 4, "w": 4, "error": 5, "e": 5, "assert": 6, "fatal": 6, "fault": 6, "f": 6]
+    private var terms: [Term] = []
+    private var text: String
+
+    init(_ input: String) {
+        let source = input as NSString
+        let matches = Self.fieldPattern.matches(in: input, range: NSRange(location: 0, length: source.length))
+        let remainder = NSMutableString(string: input)
+        for match in matches {
+            var value = source.substring(with: match.range(at: 3))
+            if value.hasPrefix("\"") || value.hasPrefix("'") {
+                value = String(value.dropFirst().dropLast())
+            }
+            terms.append(Term(key: source.substring(with: match.range(at: 2)).lowercased(), value: value, excluded: match.range(at: 1).length > 0))
+        }
+        // 倒序删除字段避免范围偏移；没有字段时完全保留旧的短语匹配行为。
+        for match in matches.reversed() {
+            remainder.replaceCharacters(in: match.range, with: "")
+        }
+        text = matches.isEmpty ? input : (remainder as String).trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.count >= 2 && text.hasPrefix("\"") && text.hasSuffix("\"") {
+            text = String(text.dropFirst().dropLast())
+        }
+    }
+
+    func matches(_ entry: RuntimeLogEntry) -> Bool {
+        for term in terms {
+            let matched: Bool
+            switch term.key {
+            case "package":
+                if term.value.lowercased() == "mine" {
+                    matched = !(entry.packageName ?? "").isEmpty
+                } else {
+                    matched = !term.value.isEmpty && (entry.packageName?.localizedCaseInsensitiveContains(term.value) ?? false)
+                }
+            case "level":
+                if let minimum = Self.priorities[term.value.lowercased()], let priority = Self.priorities[entry.level.rawValue] {
+                    matched = priority >= minimum
+                } else {
+                    matched = false
+                }
+            case "tag":
+                matched = !term.value.isEmpty && entry.subsystem.localizedCaseInsensitiveContains(term.value)
+            case "message":
+                matched = !term.value.isEmpty && entry.message.localizedCaseInsensitiveContains(term.value)
+            default:
+                matched = false
+            }
+            if term.excluded ? matched : !matched {
+                return false
+            }
+        }
+        return text.isEmpty || entry.message.localizedCaseInsensitiveContains(text) || entry.subsystem.localizedCaseInsensitiveContains(text) || entry.category.localizedCaseInsensitiveContains(text)
+    }
 }
 
 struct BuildSummary: Sendable {
@@ -317,6 +479,12 @@ struct PersistedProjectTab: Codable, Sendable {
     let selectedDestinationID: String?
     // 可选字段允许旧工作区直接解码，标题只影响展示。
     var customTitle: String? = nil
+    var androidConfiguration: AndroidRunConfiguration? = nil
+    var androidProfileConfigurations: [String: AndroidRunConfiguration]? = nil
+    var selectedAndroidProfileID: String? = nil
+    // 日志包名独立于构建配置，旧存储缺失时沿用已配置的应用包名。
+    var androidLogPackageName: String? = nil
+    var autoAttachDebugger: Bool? = nil
 }
 
 struct PersistedWorkspace: Codable, Sendable {

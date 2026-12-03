@@ -57,6 +57,7 @@ private struct PhysicalDeviceDTO: Decodable {
 private struct PhysicalCapabilityDTO: Decodable { let featureIdentifier: String?; let name: String? }
 private struct PhysicalDevicePropertiesDTO: Decodable {
     let hardware: PhysicalHardwareDTO?
+    let software: PhysicalSoftwareDTO?
     let connection: PhysicalConnectionDTO?
     let state: PhysicalStateDTO?
     let device: PhysicalDeviceNameDTO?
@@ -81,6 +82,9 @@ private struct PhysicalHardwareDTO: Decodable {
         case legacyReality = "reality"
     }
 }
+// 系统版本使用 devicectl 返回的原始字符串，保留补丁版本号。
+private struct PhysicalSoftwareDTO: Decodable { let osVersionNumber: PhysicalOSVersionDTO? }
+private struct PhysicalOSVersionDTO: Decodable { let stringValue: String? }
 private struct PhysicalConnectionDTO: Decodable { let state: String?; let transportType: String? }
 private struct PhysicalDeviceNameDTO: Decodable { let name: String? }
 // Xcode 26.5 将用户可见的真机名称放在 properties.state.name。
@@ -115,6 +119,32 @@ private struct PhysicalTerminateEnvelopeDTO: Decodable { let result: PhysicalTer
 private struct PhysicalTerminateResultDTO: Decodable {}
 private struct PhysicalInstallEnvelopeDTO: Decodable { let result: PhysicalInstallResultDTO? }
 private struct PhysicalInstallResultDTO: Decodable {}
+
+private struct PhysicalCrashFilesEnvelope: Decodable {
+    struct Result: Decodable {
+        let deviceIdentifier: String
+        let files: [PhysicalCrashFile]
+    }
+
+    let result: Result
+}
+
+struct PhysicalCrashFile: Decodable, Sendable {
+    struct Metadata: Decodable, Sendable {
+        let lastModDate: String?
+        let size: Int?
+    }
+
+    struct Resources: Decodable, Sendable {
+        let isDirectory: Bool?
+        let isSymbolicLink: Bool?
+    }
+
+    let name: String
+    let relativePath: String
+    let metadata: Metadata
+    let resources: Resources
+}
 
 // MARK: - Physical process ownership state
 
@@ -210,7 +240,7 @@ actor PhysicalDeviceAdapter {
     }
 
     func ownershipState(_ ownership: PhysicalAppOwnership) async throws -> PhysicalOwnershipState {
-        let destination = PhysicalDeviceDestination(id: ownership.deviceID, name: "Physical iOS Device", supportsLaunch: true, supportsProcessControl: true, developerModeEnabled: true)
+        let destination = PhysicalDeviceDestination(id: ownership.deviceID, name: "Physical iOS Device", modelName: nil, systemVersion: nil, supportsLaunch: true, supportsProcessControl: true, developerModeEnabled: true)
         let processes = try await runningProcesses(destination: destination)
         let executableCandidates = processes.filter { $0.normalizedExecutablePath == ownership.installedExecutablePath }
         if executableCandidates.count > 1 { throw PhysicalDeviceAdapterError.processIdentityAmbiguous }
@@ -221,9 +251,35 @@ actor PhysicalDeviceAdapter {
         return .absent
     }
 
-    func launchConsoleSpec(bundleIdentifier: String, destination: PhysicalDeviceDestination, jsonURL: URL, executionID: ExecutionID) -> CommandSpec {
+    func launchConsoleSpec(bundleIdentifier: String, destination: PhysicalDeviceDestination, jsonURL: URL, executionID: ExecutionID, waitForDebugger: Bool = false) -> CommandSpec {
         // --quiet 仅抑制 devicectl 自身的状态文本，App 的 stdout 与 stderr 仍由独立管道完整桥接。
-        spec(id: executionID, label: "Physical console", arguments: ["devicectl", "--quiet", "device", "process", "launch", "--device", destination.id, "--console", "--json-output", jsonURL.path, "--omit-deprecated-fields-in-json", bundleIdentifier])
+        var arguments = ["devicectl", "--quiet", "device", "process", "launch", "--device", destination.id, "--console", "--json-output", jsonURL.path, "--omit-deprecated-fields-in-json"]
+        if waitForDebugger {
+            arguments.append("--start-stopped")
+        }
+        arguments.append(bundleIdentifier)
+        return spec(id: executionID, label: "Physical console", arguments: arguments)
+    }
+
+    func crashFiles(executableName: String, destination: PhysicalDeviceDestination) async throws -> [PhysicalCrashFile] {
+        let arguments = ["devicectl", "device", "info", "files", "--device", destination.id, "--domain-type", "systemCrashLogs", "--no-recurse", "--search=\(executableName)", "--timeout", "5", "--json-output", "-", "--omit-deprecated-fields-in-json"]
+        let result = try await supervisor.run(spec(label: "Device crash reports", arguments: arguments))
+        guard result.exitCode == 0 else {
+            throw commandError(operation: "查询真机崩溃报告", result: result)
+        }
+        let payload = try JSONDecoder().decode(PhysicalCrashFilesEnvelope.self, from: result.stdout).result
+        guard payload.deviceIdentifier.caseInsensitiveCompare(destination.id) == .orderedSame else {
+            throw PhysicalDeviceAdapterError.deviceUnavailable
+        }
+        return payload.files
+    }
+
+    func copyCrashFile(named name: String, from destination: PhysicalDeviceDestination, to url: URL) async throws {
+        let arguments = ["devicectl", "device", "copy", "from", "--device", destination.id, "--domain-type", "systemCrashLogs", "--source=\(name)", "--destination", url.path, "--timeout", "5", "--quiet"]
+        let result = try await supervisor.run(spec(label: "Download crash report", arguments: arguments))
+        guard result.exitCode == 0 else {
+            throw commandError(operation: "下载真机崩溃报告", result: result)
+        }
     }
 
     // 使用 Xcode 26.5 devicectl 将已签名的 iphoneos App 安装到当前唯一真机。
@@ -298,7 +354,8 @@ actor PhysicalDeviceAdapter {
         let supportsProcessControl = capabilities.contains { $0.contains("process") && $0.contains("control") }
         // 优先与 Xcode 一致地显示用户设备名，字段缺失时再退回型号和旧 schema。
         let name = properties.state?.name ?? properties.hardware?.marketingName ?? properties.device?.name ?? device.name ?? "Physical iOS Device"
-        return PhysicalDeviceDestination(id: identifier, name: name, supportsLaunch: supportsLaunch, supportsProcessControl: supportsProcessControl, developerModeEnabled: properties.state?.developerModeStatus?.enabled == true)
+        // 型号与系统版本来自同一设备快照，不用工具链版本代替手机系统版本。
+        return PhysicalDeviceDestination(id: identifier, name: name, modelName: properties.hardware?.marketingName, systemVersion: properties.software?.osVersionNumber?.stringValue, supportsLaunch: supportsLaunch, supportsProcessControl: supportsProcessControl, developerModeEnabled: properties.state?.developerModeStatus?.enabled == true)
     }
 
     private static func normalizedFileURLPath(_ value: String) -> String? {

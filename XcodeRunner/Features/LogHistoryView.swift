@@ -172,7 +172,7 @@ struct LogHistoryView: View {
                     .padding(8)
                     .background(model.selectedID == run.id ? Color.accentColor.opacity(0.15) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
                     .contentShape(Rectangle())
-                }.buttonStyle(.plain)
+                }.buttonStyle(RunnerMotionButtonStyle())
             }
         }.overlay {
             if model.runs.isEmpty {

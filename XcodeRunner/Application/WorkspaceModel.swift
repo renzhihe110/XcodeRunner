@@ -11,9 +11,23 @@ final class ProjectTabModel: ObservableObject, Identifiable {
     let container: ProjectContainer
     @Published var loadState: ProjectLoadState = .loading
     @Published var metadata: ProjectMetadata?
+    // Android 配置独立保存，运行时复制到作业，避免编辑影响当前命令。
+    @Published var androidConfiguration = AndroidRunConfiguration()
+    // 日志选择与构建包名分开保存，连接日志不依赖 Gradle 配置。
+    @Published var androidLogPackageName = ""
+    @Published var androidStudioConfigurations: [AndroidStudioRunConfiguration] = []
+    @Published var selectedAndroidProfileID = ""
+    @Published var androidStudioConfigurationError: String?
+    var androidProfileConfigurations: [String: AndroidRunConfiguration] = [:]
+    var selectedAndroidStudioConfiguration: AndroidStudioRunConfiguration? {
+        androidStudioConfigurations.first { $0.id == selectedAndroidProfileID }
+    }
+    var canUseAndroidProfile: Bool {
+        selectedAndroidProfileID.isEmpty || (selectedAndroidStudioConfiguration != nil && selectedAndroidStudioConfiguration?.unsupportedReason == nil)
+    }
     @Published var selectedScheme = ""
     @Published var selectedConfiguration = ""
-    // 设备选择仅在本次会话保留，启动后由设备枚举优先选择已连接真机。
+    // Android 记住设备；iOS 沿用每次启动优先选择已连接真机。
     @Published var selectedDestinationID = ""
     @Published var runPhase: RunPhase = .none { didSet { if runPhase != .building { buildProgress = nil } } }
     @Published var runOutcome: RunOutcome?
@@ -34,6 +48,12 @@ final class ProjectTabModel: ObservableObject, Identifiable {
     }
     // 刷新期间互斥运行和配置变更，避免旧清理结果覆盖新会话。
     @Published var isRefreshingSession = false
+    // 清理和 Gradle 维护与设备作业分开持有，可取消并在退出前等待日志排空。
+    @Published var maintenanceOperation: ProjectMaintenanceOperation?
+    @Published var cleanMode: BuildCleanMode = .standard
+    @Published var autoAttachDebugger = false
+    var maintenanceTask: Task<Void, Never>?
+    var maintenanceRunID: UUID?
     @Published var buildLines: [String] = []
     // 诊断仅解析新增输出，和当前 Build 缓冲共享绝对行号及淘汰生命周期。
     @Published private(set) var buildDiagnostics: [BuildDiagnostic] = []
@@ -99,6 +119,10 @@ final class ProjectTabModel: ObservableObject, Identifiable {
     @Published var hasRequestedRun = false
     // 截屏独立于构建任务，防止连续点击产生重复请求。
     @Published var isTakingScreenshot = false
+    // 文件传输独立于运行作业，状态与错误不覆盖 App 的运行结果。
+    @Published var isExportingLogFile = false
+    @Published var logFileExportError: String?
+    var logFileExportTask: Task<Void, Never>?
     var temporaryDirectory: URL?
     var leaseKey: DestinationLeaseKey?
     var leaseOwner: DestinationLeaseOwner?
@@ -115,9 +139,17 @@ final class ProjectTabModel: ObservableObject, Identifiable {
     init(container: ProjectContainer, persisted: PersistedProjectTab? = nil) {
         id = container.id
         self.container = container
+        androidConfiguration = persisted?.androidConfiguration ?? AndroidRunConfiguration()
+        androidLogPackageName = persisted?.androidLogPackageName ?? androidConfiguration.packageName
+        if container.kind == .android {
+            selectedDestinationID = persisted?.selectedDestinationID ?? ""
+        }
+        androidProfileConfigurations = persisted?.androidProfileConfigurations ?? [:]
+        selectedAndroidProfileID = persisted?.selectedAndroidProfileID ?? ""
         customTitle = persisted?.customTitle
         selectedScheme = persisted?.selectedScheme ?? ""
         selectedConfiguration = persisted?.selectedConfiguration ?? ""
+        autoAttachDebugger = container.kind != .android && persisted?.autoAttachDebugger == true
     }
 
     // 点击诊断暂停跟随；重复点击同一条也会重新定位原始输出。
@@ -151,6 +183,9 @@ final class ProjectTabModel: ObservableObject, Identifiable {
     }
 
     var isBusy: Bool {
+        if maintenanceOperation != nil {
+            return true
+        }
         switch runPhase {
         case .preflighting, .building, .resolvingArtifact, .installing, .preparingLogs, .launching, .running, .stopping:
             return true
@@ -175,11 +210,11 @@ final class ProjectTabModel: ObservableObject, Identifiable {
 
     // 每批只读取一次筛选条件；先比较元数据，再执行较昂贵的本地化文本搜索。
     private func matchingRuntimeLogs(_ entries: [RuntimeLogEntry]) -> [RuntimeLogEntry] {
-        let search = searchText, include = includeText, exclude = excludeText; let level = selectedLevel, source = selectedSource; let subsystem = selectedSubsystem, process = selectedProcess, thread = selectedThread
+        let search = searchText, include = includeText, exclude = excludeText; let query = RuntimeLogQuery(search); let level = selectedLevel, source = selectedSource; let subsystem = selectedSubsystem, process = selectedProcess, thread = selectedThread
         guard !search.isEmpty || !include.isEmpty || !exclude.isEmpty || level != nil || source != nil || subsystem != nil || process != nil || thread != nil else { return entries }
         return entries.filter { entry in
             guard (level == nil || level == entry.level) && (source == nil || source == entry.source) && (subsystem == nil || subsystem == entry.subsystem) && (process == nil || process == entry.process) && (thread == nil || thread == entry.thread) else { return false }
-            guard search.isEmpty || entry.message.localizedCaseInsensitiveContains(search) || entry.subsystem.localizedCaseInsensitiveContains(search) || entry.category.localizedCaseInsensitiveContains(search) else { return false }
+            guard query.matches(entry) else { return false }
             return (include.isEmpty || entry.message.localizedCaseInsensitiveContains(include)) && (exclude.isEmpty || !entry.message.localizedCaseInsensitiveContains(exclude))
         }
     }
@@ -248,13 +283,23 @@ enum WorkspaceRunnerError: LocalizedError {
 
 @MainActor
 final class WorkspaceModel: ObservableObject {
+    // 全局保存上次成功打开仓库的应用路径，自选应用也可在重启后恢复。
+    @Published private(set) var repositoryApplicationPath = UserDefaults.standard.string(forKey: "repository-application-path-v1") ?? ""
+    var repositoryApplicationName: String {
+        guard !repositoryApplicationPath.isEmpty else {
+            return "Finder"
+        }
+        let name = URL(fileURLWithPath: repositoryApplicationPath).deletingPathExtension().lastPathComponent
+        return name == "Visual Studio Code" ? "VS Code" : name
+    }
+
     @Published var tabs: [ProjectTabModel] = []
     @Published var selectedTabID: ProjectID? { willSet { if newValue != selectedTabID, let selectedTab { rememberFilter(selectedTab.searchText) } } }
     // 主过滤框历史全局共享；独立键不会改变原有工作区解码格式。
     @Published private(set) var filterHistory = Array((UserDefaults.standard.stringArray(forKey: "runtime-filter-history-v1") ?? []).prefix(5))
     @Published var destinations: [RunDestination] = []
     @Published var toolchainReport: ToolchainReport?
-    @Published var environmentMessage = "正在检查 Xcode 26.5…"
+    @Published var environmentMessage = "正在检查 Xcode…"
     // 刷新状态用于菜单反馈和请求互斥，不进入项目运行状态机。
     @Published private(set) var isRefreshingDestinations = false
     @Published private(set) var destinationsRefreshedAt: Date?
@@ -268,12 +313,16 @@ final class WorkspaceModel: ObservableObject {
     @Published var showsLogHistory = false
     @Published var logHistoryError: String?
     private let supervisor = CommandSupervisor()
+    private let logFileExporter = RuntimeLogFileExporter()
     private lazy var toolchainGate = ToolchainGate(supervisor: supervisor)
     private lazy var inspector = ProjectInspector(supervisor: supervisor)
+    private lazy var android = AndroidAdapter(supervisor: supervisor)
     private lazy var simulator = SimulatorAdapter(supervisor: supervisor)
     private lazy var physicalDevice = PhysicalDeviceAdapter(supervisor: supervisor)
     private let registry = DeviceExecutionRegistry()
     private let temporaryDirectories = TemporaryDirectoryManager()
+    private lazy var crashReports = IOSCrashReportCollector(physicalDevice: physicalDevice, temporaryDirectories: temporaryDirectories)
+    private var crashReportTasks: [JobID: Task<Void, Never>] = [:]
 
     init() {
         // 独立视觉预览不读取工程、不连设备，也不覆盖用户工作区。
@@ -296,12 +345,44 @@ final class WorkspaceModel: ObservableObject {
     }
 
     var hasActiveJobs: Bool {
-        networkCapture.isBusy || tabs.contains(where: \.isBusy)
+        isKillingGradle || networkCapture.isBusy || tabs.contains(where: \.isBusy)
+    }
+
+    // Kill 是整个工作区的操作，执行期间阻止任何工程新建 Gradle 作业。
+    @Published private(set) var isKillingGradle = false
+    private var gradleKillTask: Task<Void, Never>?
+
+    // 点击时固定日志原有来源；后台传输成功后由 Finder 打开目录并选中文件。
+    func exportLogFile(_ path: String, entry: RuntimeLogEntry, tabID: ProjectID) {
+        guard let tab = tab(for: tabID), !tab.isExportingLogFile else {
+            return
+        }
+        guard let origin = entry.fileOrigin else {
+            tab.logFileExportError = "这条日志没有来源设备或应用信息，请重新连接日志后导出新采集日志中的文件。"
+            return
+        }
+        tab.isExportingLogFile = true
+        tab.logFileExportError = nil
+        tab.logFileExportTask = Task {
+            defer {
+                tab.isExportingLogFile = false
+                tab.logFileExportTask = nil
+            }
+            do {
+                let saved = try await logFileExporter.export(path: path, origin: origin)
+                try Task.checkCancellation()
+                NSWorkspace.shared.activateFileViewerSelecting([saved])
+            } catch is CancellationError {
+                return
+            } catch {
+                tab.logFileExportError = error.localizedDescription
+            }
+        }
     }
 
     func chooseAndOpenProject() {
         let panel = NSOpenPanel()
-        panel.title = "打开 Xcode 工程"
+        panel.title = "打开 Xcode 或 Gradle 工程"
         panel.prompt = "打开"
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
@@ -357,6 +438,8 @@ final class WorkspaceModel: ObservableObject {
         switch destination {
         case .simulator:
             arguments = ["simctl", "io", destination.id, "screenshot", "--type=png", url.path]
+        case .android:
+            throw AndroidRunnerError(message: "Android 截屏暂未接入。")
         case .physical:
             arguments = ["devicectl", "device", "capture", "screenshot", "--device", destination.id, "--destination", url.path, "--timeout", "30"]
         }
@@ -378,7 +461,7 @@ final class WorkspaceModel: ObservableObject {
         guard let tab = tab(for: tabID) else {
             return
         }
-        let directory = tab.container.url.deletingLastPathComponent()
+        let directory = tab.container.kind == .android ? tab.container.url : tab.container.url.deletingLastPathComponent()
         while !Task.isCancelled {
             var label: String?
             do {
@@ -412,11 +495,64 @@ final class WorkspaceModel: ObservableObject {
         }
     }
 
+    // 固定当前工程，使用 Git 定位所属仓库；worktree 的 .git 文件也由 Git 正确处理。
+    func openRepository(_ tabID: ProjectID, bundleIdentifier: String? = nil, chooseApplication: Bool = false) {
+        guard let tab = tab(for: tabID) else {
+            return
+        }
+        let directory = tab.container.kind == .android ? tab.container.url : tab.container.url.deletingLastPathComponent()
+        let savedApplicationPath = repositoryApplicationPath
+        Task {
+            do {
+                let spec = CommandSpec(id: ExecutionID(), label: "Locate repository", executableURL: URL(fileURLWithPath: "/usr/bin/git"), arguments: ["-C", directory.path, "rev-parse", "--show-toplevel"], environment: CommandEnvironment.make(), currentDirectoryURL: directory)
+                let result = try await supervisor.run(spec)
+                // Git 输出仅移除行尾换行，保留目录名自身的空格。
+                let path = result.stdoutText.replacingOccurrences(of: "\n$", with: "", options: .regularExpression)
+                guard result.exitCode == 0, path.hasPrefix("/") else {
+                    throw NSError(domain: "XcodeRunner", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法识别工程所属的 Git 仓库，请确认工程位于有效仓库内。\n" + String(result.stderrText.suffix(2_000))])
+                }
+                let repositoryURL = URL(fileURLWithPath: path, isDirectory: true)
+                let applicationURL: URL
+                if chooseApplication {
+                    // 允许选择未列出的编辑器，始终传入仓库目录而非工程容器。
+                    let panel = NSOpenPanel()
+                    panel.title = "选择打开仓库目录的应用"
+                    panel.prompt = "打开仓库"
+                    panel.allowedContentTypes = [.applicationBundle]
+                    panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+                    panel.canChooseDirectories = false
+                    panel.allowsMultipleSelection = false
+                    guard panel.runModal() == .OK, let selectedURL = panel.url else {
+                        return
+                    }
+                    applicationURL = selectedURL
+                } else if bundleIdentifier == nil && !savedApplicationPath.isEmpty {
+                    applicationURL = URL(fileURLWithPath: savedApplicationPath, isDirectory: true)
+                } else {
+                    guard let installedURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier ?? "com.apple.finder") else {
+                        throw NSError(domain: "XcodeRunner", code: 1, userInfo: [NSLocalizedDescriptionKey: "未找到所选应用，请先安装或使用“其他应用…”选择应用。"])
+                    }
+                    applicationURL = installedURL
+                }
+                try await NSWorkspace.shared.open([repositoryURL], withApplicationAt: applicationURL, configuration: NSWorkspace.OpenConfiguration())
+                // 仅打开成功后更新偏好；取消选择或启动失败均保留原来的应用。
+                repositoryApplicationPath = applicationURL.path
+                UserDefaults.standard.set(applicationURL.path, forKey: "repository-application-path-v1")
+            } catch {
+                let alert = NSAlert()
+                alert.messageText = "打开仓库目录失败"
+                alert.informativeText = error.localizedDescription
+                alert.alertStyle = .warning
+                alert.runModal()
+            }
+        }
+    }
+
     func openProjectInXcode(_ tabID: ProjectID) { guard let tab = tab(for: tabID) else { return }; Task { do { guard let applicationURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.dt.Xcode") else { throw NSError(domain: "XcodeRunner", code: 1, userInfo: [NSLocalizedDescriptionKey: "未找到 Xcode，请先安装 Xcode。"]) }; try await NSWorkspace.shared.open([tab.container.url], withApplicationAt: applicationURL, configuration: NSWorkspace.OpenConfiguration()) } catch { let alert = NSAlert(); alert.messageText = "无法使用 Xcode 打开工程"; alert.informativeText = error.localizedDescription; alert.alertStyle = .warning; alert.runModal() } } }
 
     func addProject(url: URL) {
         guard let container = Self.makeContainer(url: url) else {
-            environmentMessage = "只支持 .xcodeproj 或 .xcworkspace。"
+            environmentMessage = "请选择 .xcodeproj、.xcworkspace 或包含 gradlew 和 settings.gradle(.kts) 的 Android 工程目录。"
             return
         }
         if tabs.contains(where: { $0.id == container.id }) {
@@ -432,7 +568,7 @@ final class WorkspaceModel: ObservableObject {
 
     func closeTab(_ id: ProjectID) {
         guard let tab = tabs.first(where: { $0.id == id }) else { return }
-        guard !tab.isBusy, !tab.isRefreshingSession else {
+        guard !tab.isBusy, !tab.isRefreshingSession, !(isKillingGradle && tab.container.kind == .android) else {
             tab.errorMessage = "请先停止当前任务，再关闭项目。"
             return
         }
@@ -444,6 +580,10 @@ final class WorkspaceModel: ObservableObject {
     }
 
     func selectTab(_ id: ProjectID) {
+        // 双击或重复点击当前项目不重复发布状态、刷新界面和保存工作区。
+        guard selectedTabID != id, tabs.contains(where: { $0.id == id }) else {
+            return
+        }
         selectedTabID = id
         persistWorkspace()
     }
@@ -453,7 +593,7 @@ final class WorkspaceModel: ObservableObject {
     func renameTab(_ id: ProjectID, title: String) { guard let tab = tab(for: id) else { return }; let value = title.trimmingCharacters(in: .whitespacesAndNewlines); tab.customTitle = value.isEmpty ? nil : value; persistWorkspace() }
     func selectNextTab() { guard tabs.count > 1 else { return }; let index = tabs.firstIndex { $0.id == selectedTabID } ?? -1; selectTab(tabs[(index + 1) % tabs.count].id) }
     // 顺序处理拖入项，复用校验与去重；无效项单独报告，不中断有效工程加载。
-    func openDroppedProjects(_ urls: [URL]) { var invalid: [String] = []; for url in urls { guard url.isFileURL, Self.makeContainer(url: url) != nil else { invalid.append(url.lastPathComponent); continue }; addProject(url: url) }; if !invalid.isEmpty { let alert = NSAlert(); alert.messageText = "部分文件无法打开"; alert.informativeText = "只支持存在的 .xcworkspace 或 .xcodeproj 工程：\n" + invalid.joined(separator: "\n"); alert.runModal() } }
+    func openDroppedProjects(_ urls: [URL]) { var invalid: [String] = []; for url in urls { guard url.isFileURL, Self.makeContainer(url: url) != nil else { invalid.append(url.lastPathComponent); continue }; addProject(url: url) }; if !invalid.isEmpty { let alert = NSAlert(); alert.messageText = "部分文件无法打开"; alert.informativeText = "只支持 Xcode 工程或包含 Gradle Wrapper 的 Android 工程目录：\n" + invalid.joined(separator: "\n"); alert.runModal() } }
     // 每次保存默认打开当前用户的下载目录；面板打开前截取正文快照，保存失败不更改日志。
     func saveRuntimeLogs(_ tabID: ProjectID, window: NSWindow) {
         guard let tab = tab(for: tabID), !tab.showBuildPane, !tab.filteredRuntimeLogs.isEmpty, window.attachedSheet == nil else {
@@ -538,6 +678,116 @@ final class WorkspaceModel: ObservableObject {
         }
     }
 
+    // 平台隔离贯穿默认选择、菜单及 Run 门禁，避免工程运行到另一平台。
+    func destinationsFor(_ tab: ProjectTabModel) -> [RunDestination] {
+        destinations.filter { ($0.android != nil) == (tab.container.kind == .android) }
+    }
+
+    func setAndroidConfiguration(_ configuration: AndroidRunConfiguration, for tabID: ProjectID) {
+        guard let tab = tab(for: tabID), !tab.isBusy, !tab.isRefreshingSession else { return }
+        tab.androidConfiguration = configuration
+        if tab.androidLogPackageName.isEmpty {
+            tab.androidLogPackageName = configuration.packageName
+        }
+        if let studio = tab.selectedAndroidStudioConfiguration {
+            tab.androidConfiguration.activity = studio.activity
+        }
+        tab.androidProfileConfigurations[tab.selectedAndroidProfileID] = tab.androidConfiguration
+        tab.statusMessage = configuration.packageName.isEmpty ? "请填写 Android 运行配置" : "就绪"
+        tab.selectedScheme = configuration.task
+        tab.metadata = ProjectMetadata(name: tab.container.displayName, schemes: [configuration.task], configurations: ["Android"], targets: [])
+        tab.lastSuccessfulInstall = nil
+        persistWorkspace()
+    }
+
+    // 只读取当前设备已安装包名；由界面任务取消旧请求，避免切换设备后串列表。
+    func androidLogPackages(for tabID: ProjectID) async throws -> [String] {
+        guard let tab = tab(for: tabID), let destination = destinationsFor(tab).first(where: { $0.id == tab.selectedDestinationID })?.android else {
+            throw AndroidRunnerError(message: "请先连接并选择 Android 设备。")
+        }
+        return try await android.installedPackages(destination: destination).keys.sorted()
+    }
+
+    func setAndroidLogPackage(_ package: String, for tabID: ProjectID) {
+        guard let tab = tab(for: tabID), !tab.isBusy, !tab.isRefreshingSession else {
+            return
+        }
+        tab.androidLogPackageName = package
+        persistWorkspace()
+    }
+
+    // 独立入口只需要设备和包名，不检查 APK、Gradle、Activity 或 Studio 配置。
+    func canConnectAndroidLogs(_ tabID: ProjectID) -> Bool {
+        guard let tab = tab(for: tabID), tab.container.kind == .android, !tab.isBusy, !tab.isRefreshingSession, !tab.isRestarting, tab.loadState != .loading, !tab.androidLogPackageName.isEmpty else {
+            return false
+        }
+        return destinationsFor(tab).contains { $0.id == tab.selectedDestinationID }
+    }
+
+    func connectAndroidLogs(_ tabID: ProjectID) {
+        guard canConnectAndroidLogs(tabID), let tab = tab(for: tabID), let destination = destinationsFor(tab).first(where: { $0.id == tab.selectedDestinationID }) else {
+            return
+        }
+        beginJob(tab: tab, context: (tab.selectedScheme, "Android", destination), quickRestartApplication: nil, androidLogsOnly: true)
+    }
+
+    // 无论日志来自独立连接还是 Run，断开都只清理采集并释放租约，不停止应用。
+    func disconnectAndroidLogs(_ tabID: ProjectID) {
+        guard let tab = tab(for: tabID), tab.container.kind == .android, !tab.isRefreshingSession, tab.runPhase == .running || tab.activeJob?.androidLogsOnly == true else {
+            return
+        }
+        tab.isRestarting = false
+        Task { [weak self] in
+            await self?.stopActiveJob(tabID, finalOutcome: .succeeded, stopApplication: false)
+        }
+    }
+
+    // 手动配置和每个 Studio 配置分别存储，切换不复用其他模块的包名或 APK。
+    func selectAndroidProfile(_ id: String, for tabID: ProjectID) {
+        guard let tab = tab(for: tabID), !tab.isBusy, !tab.isRefreshingSession, tab.loadState == .ready, id.isEmpty || tab.androidStudioConfigurations.contains(where: { $0.id == id }) else { return }
+        tab.androidProfileConfigurations[tab.selectedAndroidProfileID] = tab.androidConfiguration
+        tab.selectedAndroidProfileID = id
+        let studio = tab.selectedAndroidStudioConfiguration
+        tab.androidStudioConfigurationError = studio?.unsupportedReason
+        let configuration = tab.androidProfileConfigurations[id] ?? studio?.initialConfiguration ?? AndroidRunConfiguration()
+        setAndroidConfiguration(configuration, for: tabID)
+    }
+
+    func refreshAndroidStudioConfigurations(_ tabID: ProjectID) {
+        guard let tab = tab(for: tabID), !tab.isBusy, !tab.isRefreshingSession, tab.loadState != .loading else { return }
+        Task { await loadMetadata(for: tabID) }
+    }
+
+    private func syncAndroidStudioConfigurations(_ tab: ProjectTabModel) async {
+        let projectURL = tab.container.url
+        do {
+            let configurations = try await Task.detached(priority: .utility) { try AndroidStudioConfigurations.read(project: projectURL) }.value
+            guard self.tab(for: tab.id) === tab, !tab.isBusy else { return }
+            tab.androidStudioConfigurations = configurations
+            tab.androidStudioConfigurationError = nil
+            // 旧版本仅有单份配置：匹配完整模块任务前缀后迁移，避免丢失已有 setup64 等参数。
+            if tab.androidProfileConfigurations.isEmpty {
+                tab.androidProfileConfigurations[""] = tab.androidConfiguration
+                let matches = configurations.filter { profile in profile.gradleModulePath.map { tab.androidConfiguration.task.hasPrefix($0 + ":assemble") } ?? false }
+                // 同模块可存在多个启动入口，只有唯一匹配才迁移，歧义时保留手动配置。
+                if matches.count == 1, let match = matches.first {
+                    tab.selectedAndroidProfileID = match.id
+                    tab.androidProfileConfigurations[match.id] = tab.androidConfiguration
+                }
+            }
+            if let studio = tab.selectedAndroidStudioConfiguration {
+                tab.androidConfiguration.activity = studio.activity
+                tab.androidProfileConfigurations[studio.id] = tab.androidConfiguration
+                tab.androidStudioConfigurationError = studio.unsupportedReason
+            } else if !tab.selectedAndroidProfileID.isEmpty {
+                tab.androidStudioConfigurationError = "Studio 中已找不到所选配置，请重新选择。"
+            }
+        } catch {
+            tab.androidStudioConfigurations = []
+            tab.androidStudioConfigurationError = "读取 Studio 配置失败：\(error.localizedDescription)"
+        }
+    }
+
     func setScheme(_ scheme: String, for tabID: ProjectID) {
         guard let tab = tab(for: tabID), !tab.isBusy, !tab.isRefreshingSession, tab.loadState == .ready, tab.metadata?.schemes.contains(scheme) == true else { return }
         tab.selectedScheme = scheme
@@ -552,6 +802,14 @@ final class WorkspaceModel: ObservableObject {
         guard let tab = tab(for: tabID), !tab.isBusy, !tab.isRefreshingSession else { return }
         tab.selectedConfiguration = configuration
         tab.lastSuccessfulInstall = nil
+        persistWorkspace()
+    }
+
+    func setAutoAttachDebugger(_ enabled: Bool, for tabID: ProjectID) {
+        guard let tab = tab(for: tabID), tab.container.kind != .android, tab.autoAttachDebugger != enabled else {
+            return
+        }
+        tab.autoAttachDebugger = enabled
         persistWorkspace()
     }
 
@@ -585,23 +843,30 @@ final class WorkspaceModel: ObservableObject {
         guard !Task.isCancelled else { return }
         toolchainReport = report
         environmentMessage = report.message
-        guard report.isReady else { destinations = []; return }
+
         var refreshedDestinations: [RunDestination] = []
         var notices: [String] = []
-        do {
-            refreshedDestinations.append(contentsOf: try await simulator.destinations().map(RunDestination.simulator))
-        } catch {
-            notices.append("模拟器不可用")
+        if report.isReady {
+            do {
+                refreshedDestinations.append(contentsOf: try await simulator.destinations().map(RunDestination.simulator))
+            } catch {
+                notices.append("模拟器不可用")
+            }
+            do {
+                let physicalDestinations = try await physicalDevice.destinations()
+                if physicalDestinations.count == 1 {
+                    refreshedDestinations.append(.physical(physicalDestinations[0]))
+                } else if physicalDestinations.count > 1 {
+                    notices.append("检测到多台真机")
+                }
+            } catch {
+                notices.append("真机不可用")
+            }
         }
         do {
-            let physicalDestinations = try await physicalDevice.destinations()
-            if physicalDestinations.count == 1 {
-                refreshedDestinations.append(.physical(physicalDestinations[0]))
-            } else if physicalDestinations.count > 1 {
-                notices.append("检测到多台真机")
-            }
+            refreshedDestinations.append(contentsOf: try await android.destinations().map(RunDestination.android))
         } catch {
-            notices.append("真机不可用")
+            notices.append(error.localizedDescription)
         }
         guard !Task.isCancelled else { return }
         if destinations != refreshedDestinations { destinations = refreshedDestinations }
@@ -611,14 +876,22 @@ final class WorkspaceModel: ObservableObject {
         var selectionChanged = false
         for tab in tabs where !tab.isBusy && tab.selectedDestinationID.isEmpty {
             // 仅初始化尚未选择的项目，真机优先；后续轮询不覆盖本次会话的手动选择。
-            if let preferred = destinations.first(where: { $0.physical != nil }) ?? destinations.first { tab.selectedDestinationID = preferred.id; selectionChanged = true }
+            if let preferred = destinationsFor(tab).first(where: { $0.physical != nil }) ?? destinationsFor(tab).first {
+                tab.selectedDestinationID = preferred.id
+                selectionChanged = true
+            }
         }
         if selectionChanged { persistWorkspace() }
     }
 
     // 运行中仍允许完整重新 Run；设备、Scheme 和工具链无效时继续保留原有门禁。
     func canRun(_ tabID: ProjectID) -> Bool {
-        guard let tab = tab(for: tabID), !tab.isRefreshingSession, tab.appProcessState != .stateUnknown, tab.metadata?.schemes.contains(tab.selectedScheme) == true, toolchainReport?.isReady == true else { return false }
+        if let tab = tab(for: tabID), tab.container.kind == .android {
+            return !isKillingGradle && tab.maintenanceOperation == nil && tab.canUseAndroidProfile && !tab.isRefreshingSession && tab.appProcessState != .stateUnknown && makeRunContext(for: tab) != nil && (try? AndroidAdapter.validate(tab.androidConfiguration, building: true)) != nil
+        }
+        guard let tab = tab(for: tabID), tab.maintenanceOperation == nil, !tab.isRefreshingSession, tab.appProcessState != .stateUnknown, tab.metadata?.schemes.contains(tab.selectedScheme) == true, toolchainReport?.isReady == true else {
+            return false
+        }
         return makeRunContext(for: tab) != nil
     }
 
@@ -633,8 +906,9 @@ final class WorkspaceModel: ObservableObject {
             return
         }
         tab.hasRequestedRun = true
+        let autoAttachDebugger = context.destination.android == nil && tab.autoAttachDebugger
         if !tab.isBusy {
-            beginJob(tab: tab, context: context, quickRestartApplication: nil)
+            beginJob(tab: tab, context: context, quickRestartApplication: nil, autoAttachDebugger: autoAttachDebugger)
             return
         }
         // 复用 Restart 的互斥与安全停止；Stop 或退出应用可撤销待执行的重新 Run。
@@ -644,17 +918,32 @@ final class WorkspaceModel: ObservableObject {
             guard let self else { return }
             await self.stopActiveJob(tabID, finalOutcome: nil)
             guard let current = self.tab(for: tabID), current.isRestarting, !current.isBusy, self.canRun(tabID), current.selectedScheme == context.scheme, current.selectedConfiguration == context.configuration, current.selectedDestinationID == context.destination.id else { return }
-            self.beginJob(tab: current, context: context, quickRestartApplication: nil)
+            self.beginJob(tab: current, context: context, quickRestartApplication: nil, autoAttachDebugger: autoAttachDebugger)
         }
     }
 
     // 直接启动只支持当前真机，空闲时开放，不依赖 Runner 的成功安装记录。
-    func canLaunchInstalledApplication(_ tabID: ProjectID) -> Bool { guard let tab = tab(for: tabID), !tab.isBusy, !tab.isRefreshingSession, !tab.isRestarting, tab.appProcessState != .stateUnknown, tab.loadState == .ready, tab.metadata?.schemes.contains(tab.selectedScheme) == true, toolchainReport?.isReady == true, let context = makeRunContext(for: tab) else { return false }; return context.destination.physical != nil }
-    // 同步创建作业占用入口，连续点击不会排队；后续仅查询、停止并启动已安装 App。
-    func launchInstalledApplication(_ tabID: ProjectID) { guard canLaunchInstalledApplication(tabID), let tab = tab(for: tabID), let context = makeRunContext(for: tab) else { return }; beginJob(tab: tab, context: context, quickRestartApplication: nil, launchInstalled: true) }
+    func canLaunchInstalledApplication(_ tabID: ProjectID) -> Bool {
+        guard let tab = tab(for: tabID), !tab.isBusy, !tab.isRefreshingSession, !tab.isRestarting, tab.appProcessState != .stateUnknown, tab.loadState == .ready, let context = makeRunContext(for: tab) else { return false }
+        if tab.container.kind == .android {
+            return !isKillingGradle && tab.canUseAndroidProfile && (try? AndroidAdapter.validate(tab.androidConfiguration, building: false)) != nil
+        }
+        return tab.metadata?.schemes.contains(tab.selectedScheme) == true && toolchainReport?.isReady == true && context.destination.physical != nil
+    }
+
+    // 两个平台复用直接启动入口，由作业中的平台选择具体执行流程。
+    func launchInstalledApplication(_ tabID: ProjectID) {
+        guard canLaunchInstalledApplication(tabID), let tab = tab(for: tabID), let context = makeRunContext(for: tab) else { return }
+        beginJob(tab: tab, context: context, quickRestartApplication: nil, launchInstalled: true)
+    }
 
     // UI 与入口共用重启门禁，只允许空闲或运行中且安装记录与当前选择完全一致的项目。
-    func canQuickRestart(_ tabID: ProjectID) -> Bool { guard let tab = tab(for: tabID), !tab.isRefreshingSession, !tab.isRestarting, !tab.isBusy || tab.runPhase == .running, tab.appProcessState != .stateUnknown, tab.loadState == .ready, toolchainReport?.isReady == true, let install = tab.lastSuccessfulInstall, install.projectID == tab.id, install.scheme == tab.selectedScheme, install.configuration == tab.selectedConfiguration, install.destinationID == tab.selectedDestinationID else { return false }; return makeRunContext(for: tab) != nil }
+    func canQuickRestart(_ tabID: ProjectID) -> Bool {
+        guard let tab = tab(for: tabID), tab.maintenanceOperation == nil, !tab.isRefreshingSession, !tab.isRestarting, !tab.isBusy || tab.runPhase == .running, tab.appProcessState != .stateUnknown, tab.loadState == .ready, toolchainReport?.isReady == true, let install = tab.lastSuccessfulInstall, install.projectID == tab.id, install.scheme == tab.selectedScheme, install.configuration == tab.selectedConfiguration, install.destinationID == tab.selectedDestinationID else {
+            return false
+        }
+        return makeRunContext(for: tab) != nil
+    }
 
     func quickRestart(_ tabID: ProjectID) {
         // 重复点击或构建、启动、停止中的调用不排队执行。
@@ -680,7 +969,7 @@ final class WorkspaceModel: ObservableObject {
 
     // 刷新重建本地会话状态；不将放弃旧进程跟踪误报为手机 App 已退出。
     func refreshSession(_ tabID: ProjectID) {
-        guard let tab = tab(for: tabID), !tab.isRefreshingSession, tab.loadState != .loading else {
+        guard let tab = tab(for: tabID), !tab.isRefreshingSession, tab.loadState != .loading, !(isKillingGradle && tab.container.kind == .android) else {
             return
         }
         tab.isRefreshingSession = true
@@ -690,6 +979,7 @@ final class WorkspaceModel: ObservableObject {
             guard let self else {
                 return
             }
+            await self.cancelMaintenanceOperation(tab)
             await self.stopActiveJob(tabID, finalOutcome: .cancelled)
             guard self.tab(for: tabID) === tab else {
                 return
@@ -718,7 +1008,7 @@ final class WorkspaceModel: ObservableObject {
             if tab.loadState != .ready {
                 return
             }
-            if self.toolchainReport?.isReady != true {
+            if tab.container.kind != .android && self.toolchainReport?.isReady != true {
                 tab.statusMessage = self.environmentMessage
                 tab.errorMessage = self.environmentMessage
             } else if self.makeRunContext(for: tab) == nil {
@@ -731,6 +1021,11 @@ final class WorkspaceModel: ObservableObject {
     }
 
     func stop(_ tabID: ProjectID) {
+        // 维护期间的停止只取消当前清理或同步，不停止手机上的 App。
+        if let tab = tab(for: tabID), tab.maintenanceOperation != nil {
+            Task { await cancelMaintenanceOperation(tab) }
+            return
+        }
         // Stop 同时取消尚在等待旧进程退出的 Restart，已有停止流程时不重复排队。
         guard let tab = tab(for: tabID), !tab.isRefreshingSession else { return }; tab.isRestarting = false; guard tab.runPhase != .stopping else { return }
         Task { [weak self] in await self?.stopActiveJob(tabID, finalOutcome: .cancelled) }
@@ -741,12 +1036,33 @@ final class WorkspaceModel: ObservableObject {
     }
 
     func stopAllAndWait() async {
+        // 正常退出等待清理、同步、Kill 和输出消费者结束，避免遗留管道或临时脚本。
+        gradleKillTask?.cancel()
+        await gradleKillTask?.value
+        for tab in tabs {
+            await cancelMaintenanceOperation(tab)
+        }
+        // 退出时先取消独立文件传输，等待暂存文件清理后再结束进程。
+        let exports = tabs.compactMap(\.logFileExportTask)
+        for task in exports {
+            task.cancel()
+        }
+        for task in exports {
+            await task.value
+        }
         // 先保存网络录制，再停止目标 App，避免丢失最后的 HTTP 事务。
         await networkCapture.stopAndWait()
         // 退出应用时先撤销重启请求，避免旧任务清理后再创建新任务。
         for tab in tabs { tab.isRestarting = false }
         let activeTabIDs = tabs.filter(\.isBusy).map(\.id)
         for tabID in activeTabIDs { await stopActiveJob(tabID, finalOutcome: .cancelled) }
+        let crashChecks = Array(crashReportTasks.values)
+        for task in crashChecks {
+            task.cancel()
+        }
+        for task in crashChecks {
+            await task.value
+        }
         await logArchive.drain()
     }
 
@@ -764,8 +1080,413 @@ final class WorkspaceModel: ObservableObject {
         tab(for: tabID)?.errorMessage = nil
     }
 
+    // 清理使用当前工程配置和通用平台目标，不要求连接真机或模拟器。
+    func canCleanBuild(_ tabID: ProjectID) -> Bool {
+        guard let tab = tab(for: tabID), tab.maintenanceOperation == nil, !tab.isBusy || tab.runPhase == .running, !tab.isRefreshingSession, !tab.isRestarting, tab.loadState != .loading else {
+            return false
+        }
+        if tab.container.kind == .android {
+            return !isKillingGradle
+        }
+        return toolchainReport?.isReady == true && tab.metadata?.schemes.contains(tab.selectedScheme) == true && !tab.selectedConfiguration.isEmpty
+    }
+
+    func cleanBuild(_ tabID: ProjectID) {
+        guard canCleanBuild(tabID), let tab = tab(for: tabID) else {
+            return
+        }
+        let operation = ProjectMaintenanceOperation.clean(tab.cleanMode)
+        // 清理失败也可能已删除部分产物，立即失效快速重启记录。
+        tab.lastSuccessfulInstall = nil
+        tab.maintenanceOperation = operation
+        tab.maintenanceTask = Task {
+            await performMaintenanceOperation(operation, tab: tab)
+            tab.maintenanceTask = nil
+        }
+    }
+
+    // 同步只需要工程和构建变体，设备、包名或旧运行失败均不阻止修复依赖。
+    func canSyncGradle(_ tabID: ProjectID) -> Bool {
+        guard let tab = tab(for: tabID) else {
+            return false
+        }
+        return tab.container.kind == .android && (!tab.isBusy || tab.runPhase == .running) && tab.maintenanceOperation == nil && !tab.isRefreshingSession && !tab.isRestarting && tab.loadState != .loading && !isKillingGradle
+    }
+
+    func syncGradle(_ tabID: ProjectID) {
+        guard canSyncGradle(tabID), let tab = tab(for: tabID) else {
+            return
+        }
+        tab.maintenanceOperation = .sync
+        tab.maintenanceTask = Task {
+            await performMaintenanceOperation(.sync, tab: tab)
+            tab.maintenanceTask = nil
+        }
+    }
+
+    // 先取消 Runner 自己的 Gradle 客户端，再强杀所有版本的 Daemon、客户端和 Worker。
+    func killGradle(_ tabID: ProjectID) {
+        guard let tab = tab(for: tabID), tab.container.kind == .android, !isKillingGradle, !tab.isRefreshingSession else {
+            return
+        }
+        isKillingGradle = true
+        gradleKillTask = Task {
+            defer {
+                isKillingGradle = false
+                gradleKillTask = nil
+            }
+            for project in tabs where project.container.kind == .android && project.maintenanceOperation != nil {
+                await cancelMaintenanceOperation(project)
+            }
+            for project in tabs where project.activeJob?.androidBuildsWithGradle == true && [.preflighting, .building, .resolvingArtifact].contains(project.runPhase) {
+                project.isRestarting = false
+                await stopActiveJob(project.id, finalOutcome: .cancelled, stopApplication: false)
+            }
+            guard !Task.isCancelled else {
+                return
+            }
+            tab.maintenanceOperation = .kill
+            await performMaintenanceOperation(.kill, tab: tab)
+        }
+    }
+
+    private func cancelMaintenanceOperation(_ tab: ProjectTabModel) async {
+        if tab.maintenanceOperation == .kill {
+            gradleKillTask?.cancel()
+            await gradleKillTask?.value
+        } else {
+            tab.maintenanceTask?.cancel()
+            await tab.maintenanceTask?.value
+        }
+    }
+
+    // 两端维护操作单独归档，复用构建日志容量限制，不清空现有设备运行日志。
+    private func performMaintenanceOperation(_ operation: ProjectMaintenanceOperation, tab: ProjectTabModel) async {
+        let runID = UUID()
+        let startedAt = Date()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("XcodeRunner-Maintenance-\(runID.uuidString)", isDirectory: true)
+        let configuration = tab.androidConfiguration
+        let isAndroid = tab.container.kind == .android
+        let scheme = isAndroid ? configuration.task : tab.selectedScheme
+        let buildConfiguration = isAndroid ? "Android" : tab.selectedConfiguration
+        let platform = destinations.first(where: { $0.id == tab.selectedDestinationID })?.simulator == nil ? "iOS" : "iOS Simulator"
+        tab.maintenanceRunID = runID
+        tab.buildLines.removeAll(keepingCapacity: true)
+        tab.buildPayloadBytes = 0
+        tab.droppedBuildLineCount = 0
+        tab.resetBuildDiagnostics()
+        tab.buildSummary = nil
+        tab.buildProgress = nil
+        tab.showBuildSummary = true
+        tab.showBuildPane = true
+        tab.errorMessage = nil
+        tab.lastRunError = nil
+        tab.logArchiveError = nil
+        tab.statusMessage = "\(operation.title)执行中…"
+        if tab.activeJob == nil {
+            tab.runStartedAt = startedAt
+            tab.runEndedAt = nil
+            tab.runOutcome = nil
+        }
+        logArchive.begin(ArchivedRun(id: runID, projectName: tab.displayTitle, projectPath: tab.container.url.path, scheme: scheme, configuration: buildConfiguration, deviceName: isAndroid ? "本机 Gradle" : "本机 Xcode", operation: operation.title, startedAt: startedAt, ownerPID: ProcessInfo.processInfo.processIdentifier, status: tab.statusMessage)) { [weak tab] message in
+            Task { @MainActor in
+                if tab?.maintenanceRunID == runID {
+                    tab?.logArchiveError = message
+                }
+            }
+        }
+        defer {
+            try? FileManager.default.removeItem(at: directory)
+            tab.maintenanceRunID = nil
+            tab.maintenanceOperation = nil
+        }
+        var outcome: RunOutcome = .succeeded
+        var message = "\(operation.title)完成"
+        do {
+            let spec: CommandSpec
+            var derivedData: URL?
+            switch operation {
+            case .sync:
+                let name = "xcodeRunnerSync" + runID.uuidString.replacingOccurrences(of: "-", with: "")
+                let script = try AndroidAdapter.syncScript(configuration: configuration, taskName: name)
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                let scriptURL = directory.appendingPathComponent("sync.gradle")
+                try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+                // 根目录临时任务也要配置目标模块，避免 configure-on-demand 跳过 Android 变体。
+                spec = try await android.gradleSpec(container: tab.container, configuration: configuration, arguments: [name, "--init-script", scriptURL.path, "--refresh-dependencies", "--no-configuration-cache", "--no-configure-on-demand"])
+            case .kill:
+                spec = await android.killGradleSpec()
+            case let .clean(mode):
+                if isAndroid {
+                    spec = try await android.gradleSpec(container: tab.container, configuration: configuration, arguments: ["clean"])
+                } else {
+                    let arguments = ["xcodebuild"] + tab.container.xcodebuildArguments + ["-scheme", scheme, "-configuration", buildConfiguration, "-destination", "generic/platform=\(platform)", "-hideShellScriptEnvironment", "clean", "CODE_SIGNING_ALLOWED=NO"]
+                    spec = CommandSpec(id: ExecutionID(), label: operation.title, executableURL: URL(fileURLWithPath: "/usr/bin/xcrun"), arguments: arguments, environment: CommandEnvironment.make(), currentDirectoryURL: tab.container.url.deletingLastPathComponent())
+                    if mode == .deep {
+                        appendBuildLines(["正在核对当前工程的 DerivedData…"], stream: .stdout, tab: tab, runID: runID)
+                        derivedData = try await inspector.derivedDataDirectory(for: tab.container, scheme: scheme, configuration: buildConfiguration, platform: platform)
+                    }
+                }
+            }
+            try Task.checkCancellation()
+            appendBuildLines(["\(operation.title) · \(tab.container.url.path)"], stream: .stdout, tab: tab, runID: runID)
+            appendBuildLines(["执行：" + ([spec.executableURL.path] + spec.arguments).joined(separator: " ")], stream: .stdout, tab: tab, runID: runID)
+            let result = try await streamCommandLines(spec) { [weak self] lines, stream in
+                self?.appendBuildLines(lines, stream: stream, tab: tab, runID: runID)
+            }
+            try Task.checkCancellation()
+            guard result.exitCode == 0 || (operation == .kill && result.exitCode == 1) else {
+                // 提示保留 stderr 中最早的失败原因，完整输出留在日志，避免被配置输出淹没。
+                let details = result.stderrText.isEmpty ? result.stdoutText : result.stderrText
+                let summary = details.split(whereSeparator: \.isNewline).prefix(10).joined(separator: "\n")
+                throw ProjectInspectionError.metadataFailed("\(operation.title)失败（exit \(result.exitCode)），请查看构建日志。\n" + String(summary.prefix(700)))
+            }
+            // 标准 Clean 成功后才清除工程缓存；删除前再次校验路径与工程归属。
+            if case .clean(.deep) = operation {
+                try Task.checkCancellation()
+                if isAndroid {
+                    let cache = tab.container.url.appendingPathComponent(".gradle", isDirectory: true)
+                    appendBuildLines(["清除工程缓存：\(cache.path)"], stream: .stdout, tab: tab, runID: runID)
+                    try await android.clearProjectCache(container: tab.container)
+                } else if let derivedData {
+                    appendBuildLines(["清除 DerivedData：\(derivedData.path)"], stream: .stdout, tab: tab, runID: runID)
+                    try await inspector.clearDerivedData(derivedData, for: tab.container)
+                    appendBuildLines(["当前工程 DerivedData 已移到废纸篓，可恢复。"], stream: .stdout, tab: tab, runID: runID)
+                }
+            }
+            if operation == .kill {
+                message = result.exitCode == 1 ? "未发现 Gradle 进程" : "已强制结束所有 Gradle 进程"
+            }
+        } catch is CancellationError {
+            outcome = .cancelled
+            message = "\(operation.title)已取消"
+        } catch {
+            outcome = .failed
+            message = "\(operation.title)失败"
+            tab.errorMessage = error.localizedDescription
+            appendBuildLines([error.localizedDescription], stream: .stderr, tab: tab, runID: runID)
+        }
+        appendBuildLines([message], stream: .stdout, tab: tab, runID: runID)
+        tab.statusMessage = message
+        tab.buildSummary = BuildSummary(outcome: outcome, duration: Date().timeIntervalSince(startedAt), lineCount: tab.buildLines.count, title: message, completedAt: Date())
+        if tab.activeJob == nil {
+            tab.runPhase = .finished
+            tab.runOutcome = outcome
+            tab.runEndedAt = Date()
+        }
+        logArchive.finish(runID, status: message)
+    }
+
     // 直接启动复用作业清理与互斥状态，通过独立分支保证不进入构建安装流程。
-    private func beginJob(tab: ProjectTabModel, context: (scheme: String, configuration: String, destination: RunDestination), quickRestartApplication: BuiltApplication?, launchInstalled: Bool = false) {
+    // 所有 Gradle/adb 输出按到达顺序解码，结束前排空，避免 UTF-8 分片及尾部日志丢失。
+    private func runAndroidCommand(_ spec: CommandSpec, tabID: ProjectID, job: ActiveJob, runtime: Bool = false, runtimeUID: UInt32? = nil) async throws -> CommandResult {
+        try ensureCurrent(tabID: tabID, job: job)
+        register(spec.id, tabID: tabID)
+        defer { unregister(spec.id, tabID: tabID) }
+        return try await streamCommandLines(spec) { [weak self] lines, stream in
+            let selected = runtimeUID.map { uid in lines.compactMap { AndroidAdapter.logLine($0, matchingUID: uid) } } ?? lines
+            self?.appendAndroidLines(selected, stream: stream, runtime: runtime, tabID: tabID, job: job)
+        }
+    }
+
+    // 构建、维护和 logcat 共用有序解码，取消时仍等待尾部日志排空。
+    private func streamCommandLines(_ spec: CommandSpec, onLines: @escaping @MainActor ([String], CommandStream) -> Void) async throws -> CommandResult {
+        let (stream, continuation) = AsyncStream<CommandChunk>.makeStream()
+        let consumer = Task { @MainActor in
+            let stdout = UTF8LineFramer()
+            let stderr = UTF8LineFramer()
+            for await chunk in stream {
+                let framer = chunk.stream == .stdout ? stdout : stderr
+                let lines = await framer.append(chunk.data)
+                onLines(lines, chunk.stream)
+            }
+            for (framer, source) in [(stdout, CommandStream.stdout), (stderr, CommandStream.stderr)] {
+                if let tail = await framer.finish() {
+                    onLines([tail], source)
+                }
+            }
+        }
+        do {
+            let result = try await supervisor.run(spec) { continuation.yield($0) }
+            continuation.finish()
+            await consumer.value
+            return result
+        } catch {
+            continuation.finish()
+            await consumer.value
+            throw error
+        }
+    }
+
+    private func appendAndroidLines(_ lines: [String], stream: CommandStream, runtime: Bool, tabID: ProjectID, job: ActiveJob) {
+        guard let tab = tab(for: tabID), tab.activeJob?.id == job.id, tab.generation == job.generation else { return }
+        if runtime {
+            for line in lines {
+                // 已按本次连接的 UID 过滤，将包名快照写入日志供查询和归档使用。
+                var entry = AndroidAdapter.logEntry(line, id: tab.nextLogSequence)
+                entry.packageName = job.androidConfiguration?.packageName
+                appendRuntimeEntry(entry, to: tab)
+            }
+        } else {
+            appendBuildLines(lines, stream: stream, tabID: tabID, job: job)
+        }
+    }
+
+    private func executeAndroidRun(tabID: ProjectID, job: ActiveJob, launchInstalled: Bool) async {
+        let startedAt = Date()
+        do {
+            guard let destination = job.destination.android, let configuration = job.androidConfiguration else { throw WorkspaceRunnerError.invalidSelection }
+            try AndroidAdapter.validate(configuration, building: !launchInstalled)
+            guard try await android.destinations().contains(destination) else {
+                throw AndroidRunnerError(message: "所选 Android 设备离线或未授权，请解锁设备并允许 USB 调试。")
+            }
+            try ensureCurrent(tabID: tabID, job: job)
+            try await acquireLease(tabID: tabID, job: job, bundleIdentifier: configuration.packageName)
+            tab(for: tabID)?.activeJob?.bundleIdentifier = configuration.packageName
+            if !launchInstalled {
+                setPhase(.building, message: "正在执行 Gradle \(configuration.task)…", tabID: tabID, job: job)
+                let spec = try await android.buildSpec(container: job.container, configuration: configuration, destination: destination)
+                let result = try await runAndroidCommand(spec, tabID: tabID, job: job)
+                try ensureCurrent(tabID: tabID, job: job)
+                guard result.exitCode == 0 else {
+                    throw AndroidRunnerError(message: "Gradle 构建失败（exit \(result.exitCode)），请查看构建日志。\n" + String((result.stderrText + result.stdoutText).suffix(4_000)))
+                }
+                setPhase(.resolvingArtifact, message: "正在核对 APK…", tabID: tabID, job: job)
+                let apk = URL(fileURLWithPath: configuration.apkPath, relativeTo: job.container.url).standardizedFileURL
+                try await android.validateAPK(apk, package: configuration.packageName)
+                try ensureCurrent(tabID: tabID, job: job)
+                setPhase(.installing, message: "正在安装 APK…", tabID: tabID, job: job)
+                let install = try await android.adbSpec(["install", "-r", apk.path], destination: destination)
+                let installed = try await runAndroidCommand(install, tabID: tabID, job: job)
+                try ensureCurrent(tabID: tabID, job: job)
+                guard installed.exitCode == 0, installed.stdoutText.contains("Success") else {
+                    throw AndroidRunnerError(message: "APK 安装失败：" + String((installed.stderrText + installed.stdoutText).suffix(4_000)))
+                }
+                tab(for: tabID)?.buildSummary = BuildSummary(outcome: .succeeded, duration: Date().timeIntervalSince(startedAt), lineCount: tab(for: tabID)?.buildLines.count ?? 0, title: "构建与安装成功", completedAt: Date())
+            }
+            // 使用明确组件或设备解析的 Launcher，绝不把界面文本直接拼进 shell。
+            var component = configuration.packageName + "/" + configuration.activity
+            if configuration.activity.isEmpty {
+                let resolved = try await android.query(["shell", "cmd", "package", "resolve-activity", "--brief", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", configuration.packageName], destination: destination)
+                guard let value = resolved.stdoutText.split(whereSeparator: \.isNewline).map(String.init).last(where: { $0.hasPrefix(configuration.packageName + "/") }), value.range(of: #"^[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+$"#, options: .regularExpression) != nil else {
+                    throw AndroidRunnerError(message: "没有找到已安装应用的 Launcher Activity，请填写启动入口。")
+                }
+                component = value
+            }
+            try ensureCurrent(tabID: tabID, job: job)
+            _ = try await android.query(["shell", "am", "force-stop", configuration.packageName], destination: destination)
+            try ensureCurrent(tabID: tabID, job: job)
+            let clock = try await android.query(["shell", "date", "+%s"], destination: destination)
+            guard let epoch = UInt64(clock.stdoutText.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                throw AndroidRunnerError(message: "无法读取 Android 设备时间。")
+            }
+            try ensureCurrent(tabID: tabID, job: job)
+            setPhase(.launching, message: "正在启动 Android 应用…", tabID: tabID, job: job)
+            tab(for: tabID)?.appProcessState = .launching
+            let launch = try await android.adbSpec(["shell", "am", "start", "-W", "-n", "'" + component + "'"], destination: destination)
+            let launched = try await runAndroidCommand(launch, tabID: tabID, job: job)
+            try ensureCurrent(tabID: tabID, job: job)
+            guard launched.exitCode == 0, !launched.stdoutText.contains("Error:"), !launched.stderrText.contains("Error:") else {
+                throw AndroidRunnerError(message: "Android 应用启动失败：" + String((launched.stderrText + launched.stdoutText).suffix(4_000)))
+            }
+            var identity: AndroidProcessIdentity?
+            for _ in 0..<20 {
+                identity = try await android.processIdentity(package: configuration.packageName, destination: destination)
+                if identity != nil {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(250))
+            }
+            try ensureCurrent(tabID: tabID, job: job)
+            guard let identity, let tab = tab(for: tabID) else {
+                throw AndroidRunnerError(message: "启动后未找到 Android 主进程，应用可能已退出；请检查启动入口。")
+            }
+            tab.activeJob?.androidProcess = identity
+            tab.activeJob?.processIdentifier = identity.pid
+            tab.appProcessState = .running
+            tab.consoleSourceState = .connecting
+            tab.showBuildPane = false
+            setPhase(.running, message: "运行中 · Android · \(destination.name)", tabID: tabID, job: job)
+            try await streamAndroidLogs(tabID: tabID, job: job, destination: destination, package: configuration.packageName, since: epoch)
+        } catch is CancellationError {
+            return
+        } catch {
+            await failJob(tabID: tabID, job: job, error: error, startedAt: startedAt)
+        }
+    }
+
+    // 独立连接不调用启动/停止命令，也不获取设备执行租约。
+    private func executeAndroidLogConnection(tabID: ProjectID, job: ActiveJob) async {
+        do {
+            guard let destination = job.destination.android, let package = job.androidConfiguration?.packageName else {
+                throw WorkspaceRunnerError.invalidSelection
+            }
+            try await streamAndroidLogs(tabID: tabID, job: job, destination: destination, package: package)
+        } catch is CancellationError {
+            return
+        } catch {
+            await failJob(tabID: tabID, job: job, error: error, startedAt: tab(for: tabID)?.runStartedAt ?? Date())
+        }
+    }
+
+    // 日志生命周期由连接控制，App 未运行或手动重启都不结束 logcat。
+    private func streamAndroidLogs(tabID: ProjectID, job: ActiveJob, destination: AndroidDestination, package: String, since epoch: UInt64? = nil) async throws {
+        try ensureCurrent(tabID: tabID, job: job)
+        tab(for: tabID)?.consoleSourceState = .connecting
+        let logs = try await android.logSpec(package: package, destination: destination, since: epoch)
+        try ensureCurrent(tabID: tabID, job: job)
+        guard let tab = tab(for: tabID) else {
+            throw WorkspaceRunnerError.staleJob
+        }
+        tab.activeJob?.bundleIdentifier = package
+        tab.consoleSourceState = .streaming
+        tab.showBuildPane = false
+        setPhase(.running, message: "日志已连接 · \(package)", tabID: tabID, job: job)
+        tab.processMonitorTask = Task { [weak self] in
+            await self?.monitorAndroidProcess(tabID: tabID, job: job, destination: destination, package: package)
+        }
+        let result = try await runAndroidCommand(logs.command, tabID: tabID, job: job, runtime: true, runtimeUID: logs.uid)
+        try ensureCurrent(tabID: tabID, job: job)
+        tab.processMonitorTask?.cancel()
+        tab.processMonitorTask = nil
+        tab.consoleSourceState = .degraded
+        tab.statusMessage = "日志连接已中断（exit \(result.exitCode)），请断开后重新连接"
+        tab.lastRunError = String((result.stderrText + result.stdoutText).suffix(2_000))
+    }
+
+    // 状态查询只更新展示，退出后等待手动启动；新进程不继承 Runner 的停止所有权。
+    private func monitorAndroidProcess(tabID: ProjectID, job: ActiveJob, destination: AndroidDestination, package: String) async {
+        while !Task.isCancelled {
+            do {
+                let pid = try await android.processID(package: package, destination: destination)
+                try ensureCurrent(tabID: tabID, job: job)
+                guard let tab = tab(for: tabID), tab.consoleSourceState == .streaming else {
+                    return
+                }
+                tab.activeJob?.processIdentifier = pid
+                if tab.activeJob?.androidProcess?.pid != pid {
+                    tab.activeJob?.androidProcess = nil
+                }
+                tab.appProcessState = pid == nil ? .notRunning : .running
+                tab.statusMessage = pid == nil ? "日志已连接 · 等待 \(package) 启动" : "日志已连接 · \(package)"
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, let tab = tab(for: tabID), tab.activeJob?.id == job.id, tab.consoleSourceState == .streaming else {
+                    return
+                }
+                tab.appProcessState = .unknown
+                tab.statusMessage = "日志已连接 · 应用状态暂不可用"
+            }
+            do {
+                try await Task.sleep(for: .seconds(1))
+            } catch {
+                return
+            }
+        }
+    }
+
+    private func beginJob(tab: ProjectTabModel, context: (scheme: String, configuration: String, destination: RunDestination), quickRestartApplication: BuiltApplication?, launchInstalled: Bool = false, androidLogsOnly: Bool = false, autoAttachDebugger: Bool = false) {
         tab.processMonitorTask?.cancel()
         tab.processMonitorTask = nil
         // 先取消旧会话的发布任务，再允许新的日志 ID 从 1 开始。
@@ -774,11 +1495,15 @@ final class WorkspaceModel: ObservableObject {
         tab.runStartedAt = Date()
         tab.runEndedAt = nil
         tab.showBuildSummary = true
-        let job = ActiveJob(id: JobID(), generation: tab.generation, container: tab.container, scheme: context.scheme, configuration: context.configuration, destination: context.destination, bundleIdentifier: quickRestartApplication?.bundleIdentifier, processIdentifier: nil, physicalOwnership: nil)
+        var androidConfiguration = tab.container.kind == .android ? tab.androidConfiguration : nil
+        if androidLogsOnly {
+            androidConfiguration?.packageName = tab.androidLogPackageName
+        }
+        let job = ActiveJob(id: JobID(), generation: tab.generation, container: tab.container, scheme: context.scheme, configuration: context.configuration, destination: context.destination, bundleIdentifier: quickRestartApplication?.bundleIdentifier, processIdentifier: nil, physicalOwnership: nil, androidConfiguration: androidConfiguration, androidLogsOnly: androidLogsOnly, androidBuildsWithGradle: tab.container.kind == .android && !launchInstalled && !androidLogsOnly, autoAttachDebugger: autoAttachDebugger)
         tab.activeJob = job
         // 每次实际创建的运行作业单独建档；清空和内存淘汰不影响历史文件。
         tab.logArchiveError = nil
-        let archivedRun = ArchivedRun(id: job.id.rawValue, projectName: tab.displayTitle, projectPath: tab.container.url.path, scheme: job.scheme, configuration: job.configuration, deviceName: job.destination.name, operation: launchInstalled ? "直接启动" : (quickRestartApplication == nil ? "Run" : "快速重启"), startedAt: tab.runStartedAt ?? Date(), ownerPID: ProcessInfo.processInfo.processIdentifier, status: "运行中")
+        let archivedRun = ArchivedRun(id: job.id.rawValue, projectName: tab.displayTitle, projectPath: tab.container.url.path, scheme: job.scheme, configuration: job.configuration, deviceName: job.destination.name, operation: androidLogsOnly ? "连接日志" : launchInstalled ? "直接启动" : (quickRestartApplication == nil ? "Run" : "快速重启"), startedAt: tab.runStartedAt ?? Date(), ownerPID: ProcessInfo.processInfo.processIdentifier, status: "运行中")
         logArchive.begin(archivedRun) { [weak self, weak tab] message in
             Task { @MainActor in
                 self?.logHistoryError = message
@@ -793,9 +1518,11 @@ final class WorkspaceModel: ObservableObject {
         // 新运行开始时清除上一轮的错误详情。
         tab.lastRunError = nil
         tab.errorMessage = nil
-        tab.statusMessage = launchInstalled ? "正在准备启动已安装 App…" : (quickRestartApplication == nil ? "正在准备 Run…" : "正在准备快速重启…")
+        tab.statusMessage = androidLogsOnly ? "正在连接 Android 日志…" : launchInstalled ? "正在准备启动已安装 App…" : (quickRestartApplication == nil ? "正在准备 Run…" : "正在准备快速重启…")
         // 直接启动默认展示新一轮 Runtime，避免显示前次编译内容。
-        if launchInstalled { tab.showBuildPane = false }
+        if launchInstalled || androidLogsOnly {
+            tab.showBuildPane = false
+        }
         tab.appProcessState = .unknown
         tab.consoleSourceState = .disabled
         tab.unifiedSourceState = .disabled
@@ -806,7 +1533,7 @@ final class WorkspaceModel: ObservableObject {
         tab.nextLogSequence = 1
         tab.runtimePayloadBytes = 0
         tab.droppedRuntimeLogCount = 0
-        if quickRestartApplication == nil {
+        if quickRestartApplication == nil && !androidLogsOnly {
             // 新一轮完整 Run 失效旧安装记录，避免失败后重启已被替换的产物。
             tab.lastSuccessfulInstall = nil
             tab.buildLines.removeAll(keepingCapacity: true)
@@ -817,7 +1544,11 @@ final class WorkspaceModel: ObservableObject {
         }
         let task = Task { [weak self] in
             guard let self else { return }
-            if launchInstalled {
+            if androidLogsOnly {
+                await self.executeAndroidLogConnection(tabID: tab.id, job: job)
+            } else if job.destination.android != nil {
+                await self.executeAndroidRun(tabID: tab.id, job: job, launchInstalled: launchInstalled)
+            } else if launchInstalled {
                 await self.executePhysicalInstalledLaunch(tabID: tab.id, job: job)
             } else if let application = quickRestartApplication {
                 await self.executeQuickRestart(tabID: tab.id, job: job, application: application)
@@ -879,7 +1610,7 @@ final class WorkspaceModel: ObservableObject {
 
             let bootExecutionID = ExecutionID()
             register(bootExecutionID, tabID: tabID)
-            setPhase(.installing, message: "正在准备 iOS 26.5 模拟器…", tabID: tabID, job: job)
+            setPhase(.installing, message: "正在准备 iOS \(simulatorDestination.runtimeVersion) 模拟器…", tabID: tabID, job: job)
             try await simulator.boot(simulatorDestination, executionID: bootExecutionID) { [weak self] chunk in
                 Task { await self?.appendBuildChunk(chunk, tabID: tabID, job: job) }
             }
@@ -917,7 +1648,7 @@ final class WorkspaceModel: ObservableObject {
             guard report.isReady else { throw WorkspaceRunnerError.buildFailed(exitCode: 1, details: report.message) }
             let bootExecutionID = ExecutionID()
             register(bootExecutionID, tabID: tabID)
-            setPhase(.preflighting, message: "正在准备 iOS 26.5 模拟器…", tabID: tabID, job: job)
+            setPhase(.preflighting, message: "正在准备 iOS \(simulatorDestination.runtimeVersion) 模拟器…", tabID: tabID, job: job)
             try await simulator.boot(simulatorDestination, executionID: bootExecutionID) { [weak self] chunk in
                 Task { await self?.appendBuildChunk(chunk, tabID: tabID, job: job) }
             }
@@ -941,7 +1672,9 @@ final class WorkspaceModel: ObservableObject {
         let consoleFramer = UTF8LineFramer()
         register(consoleExecutionID, tabID: tabID)
         tab(for: tabID)?.consoleSourceState = .connecting
-        let consoleSpec = await simulator.launchConsoleSpec(bundleIdentifier: application.bundleIdentifier, destination: destination, executionID: consoleExecutionID)
+        let consoleSpec = await simulator.launchConsoleSpec(bundleIdentifier: application.bundleIdentifier, destination: destination, executionID: consoleExecutionID, waitForDebugger: job.autoAttachDebugger)
+        try ensureCurrent(tabID: tabID, job: job)
+        tab(for: tabID)?.activeJob?.iosCrashLaunch = IOSCrashLaunch(destination: job.destination, bundleIdentifier: application.bundleIdentifier, executableName: application.executableName, startedAt: Date())
         Task { [weak self] in
             guard let self else { return }
             var consoleErrorMessage: String?
@@ -974,6 +1707,9 @@ final class WorkspaceModel: ObservableObject {
         guard let processIdentifier else { throw SimulatorAdapterError.processIdentityUnavailable }
         try ensureCurrent(tabID: tabID, job: job)
         tab(for: tabID)?.activeJob?.processIdentifier = processIdentifier
+        if job.autoAttachDebugger {
+            try await attachDebugger(tabID: tabID, job: job, processIdentifier: processIdentifier)
+        }
         tab(for: tabID)?.appProcessState = .running
         tab(for: tabID)?.consoleSourceState = .streaming
 
@@ -1087,7 +1823,8 @@ final class WorkspaceModel: ObservableObject {
             invalidateLastSuccessfulInstalls(destinationID: job.destination.id, bundleIdentifier: builtApplication.bundleIdentifier, except: tabID)
             // 成功安装并查询到 App 后记录本次产物，即使锁屏导致首次启动失败也可解锁后 Restart。
             tab(for: tabID)?.lastSuccessfulInstall = LastSuccessfulInstall(projectID: job.container.id, scheme: job.scheme, configuration: job.configuration, destinationID: job.destination.id, application: builtApplication, installedAt: Date())
-            try await launchPhysical(tabID: tabID, job: job, destination: destination, application: installedApplication, directory: directory)
+            let localExecutable = builtApplication.url.appendingPathComponent(builtApplication.executableName)
+            try await launchPhysical(tabID: tabID, job: job, destination: destination, application: installedApplication, directory: directory, localExecutable: localExecutable)
             tab(for: tabID)?.statusMessage = "运行中 · \(destination.name)"
         } catch is CancellationError {
             return
@@ -1096,7 +1833,7 @@ final class WorkspaceModel: ObservableObject {
         }
     }
 
-    private func launchPhysical(tabID: ProjectID, job: ActiveJob, destination: PhysicalDeviceDestination, application: PhysicalInstalledApplication, directory: URL) async throws {
+    private func launchPhysical(tabID: ProjectID, job: ActiveJob, destination: PhysicalDeviceDestination, application: PhysicalInstalledApplication, directory: URL, localExecutable: URL? = nil) async throws {
         try ensureCurrent(tabID: tabID, job: job)
         setPhase(.preparingLogs, message: "正在连接真机控制台日志…", tabID: tabID, job: job)
         let consoleExecutionID = ExecutionID()
@@ -1110,7 +1847,10 @@ final class WorkspaceModel: ObservableObject {
         tab(for: tabID)?.appProcessState = .launching
         tab(for: tabID)?.consoleSourceState = .connecting
         tab(for: tabID)?.unifiedSourceState = .disabled
-        let consoleSpec = await physicalDevice.launchConsoleSpec(bundleIdentifier: application.bundleIdentifier, destination: destination, jsonURL: launchJSONURL, executionID: consoleExecutionID)
+        let consoleSpec = await physicalDevice.launchConsoleSpec(bundleIdentifier: application.bundleIdentifier, destination: destination, jsonURL: launchJSONURL, executionID: consoleExecutionID, waitForDebugger: job.autoAttachDebugger)
+        try ensureCurrent(tabID: tabID, job: job)
+        let executableName = URL(fileURLWithPath: application.installedExecutablePath).lastPathComponent
+        tab(for: tabID)?.activeJob?.iosCrashLaunch = IOSCrashLaunch(destination: job.destination, bundleIdentifier: application.bundleIdentifier, executableName: executableName, startedAt: Date(), installedExecutablePath: application.installedExecutablePath)
         Task { [weak self] in
             guard let self else { return }
             var consoleErrorMessage: String?
@@ -1159,6 +1899,9 @@ final class WorkspaceModel: ObservableObject {
         let ownership = PhysicalAppOwnership(deviceID: destination.id, bundleIdentifier: application.bundleIdentifier, installedAppURLPrefix: application.installedURLPrefix, installedExecutablePath: application.installedExecutablePath, process: process, launchGeneration: job.generation)
         tab(for: tabID)?.activeJob?.processIdentifier = process.processIdentifier
         tab(for: tabID)?.activeJob?.physicalOwnership = ownership
+        if job.autoAttachDebugger {
+            try await attachDebugger(tabID: tabID, job: job, processIdentifier: process.processIdentifier, localExecutable: localExecutable)
+        }
         tab(for: tabID)?.appProcessState = .running
         tab(for: tabID)?.consoleSourceState = .streaming
         setPhase(.running, message: "运行中 · \(destination.name)", tabID: tabID, job: job)
@@ -1167,6 +1910,71 @@ final class WorkspaceModel: ObservableObject {
             await self.monitorPhysicalProcess(tabID: tabID, job: job, ownership: ownership)
         }
         tab(for: tabID)?.processMonitorTask = processMonitorTask
+    }
+
+    private func attachDebugger(tabID: ProjectID, job: ActiveJob, processIdentifier: Int32, localExecutable: URL? = nil) async throws {
+        try ensureCurrent(tabID: tabID, job: job)
+        guard let directory = tab(for: tabID)?.temporaryDirectory else {
+            throw IOSLiveDebuggerError.attachFailed("本次运行的暂存目录不可用。")
+        }
+        setPhase(.launching, message: "正在附加 LLDB…", tabID: tabID, job: job)
+        let debugger = IOSLiveDebugger(directory: directory)
+        let executionID = ExecutionID()
+        let spec = try debugger.command(destination: job.destination, processIdentifier: processIdentifier, executionID: executionID, localExecutable: localExecutable)
+        register(executionID, tabID: tabID)
+        var exitDetails: String?
+        let debuggerTask = Task { @MainActor [weak self] in
+            guard let self else {
+                return
+            }
+            defer {
+                self.unregister(executionID, tabID: tabID)
+            }
+            do {
+                let result = try await self.supervisor.run(spec)
+                let diagnostic = result.stderrText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let details = diagnostic.isEmpty ? "LLDB 已退出（exit \(result.exitCode)）。" : String(diagnostic.suffix(2_000))
+                exitDetails = details
+                if result.exitCode != 0, let tab = self.tab(for: tabID), tab.activeJob?.id == job.id, tab.runPhase == .running {
+                    self.appendDebuggerLog("LLDB 会话已结束 · \(details)", level: .warning, to: tab)
+                }
+            } catch {
+                exitDetails = error.localizedDescription
+            }
+        }
+
+        do {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(30))
+            while ContinuousClock.now < deadline {
+                try ensureCurrent(tabID: tabID, job: job)
+                if debugger.isAttached, let tab = tab(for: tabID) {
+                    appendDebuggerLog("LLDB 已附加 · PID \(processIdentifier)", level: .notice, to: tab)
+                    return
+                }
+                if let exitDetails {
+                    throw IOSLiveDebuggerError.attachFailed(exitDetails)
+                }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            throw IOSLiveDebuggerError.attachFailed("等待 PID \(processIdentifier) 超时。")
+        } catch {
+            debuggerTask.cancel()
+            throw error
+        }
+    }
+
+    private func appendDebuggerLog(_ message: String, level: RuntimeLogLevel, to tab: ProjectTabModel) {
+        appendRuntimeEntry(RuntimeLogEntry(id: tab.nextLogSequence, timestamp: Date(), level: level, source: .system, subsystem: "LLDB", category: level == .fault ? "崩溃堆栈" : "调试", process: tab.activeJob?.iosCrashLaunch?.executableName ?? "", thread: "", message: message), to: tab)
+    }
+
+    @discardableResult
+    private func appendLiveBacktrace(tab: ProjectTabModel, job: ActiveJob) -> Bool {
+        guard job.autoAttachDebugger, tab.activeJob?.id == job.id, let processIdentifier = tab.activeJob?.processIdentifier,
+              let directory = tab.temporaryDirectory, let backtrace = IOSLiveDebugger(directory: directory).backtrace, !backtrace.isEmpty else {
+            return false
+        }
+        appendDebuggerLog("LLDB 崩溃堆栈 · PID \(processIdentifier)\n\(backtrace)", level: .fault, to: tab)
+        return true
     }
 
     private func acquireLease(tabID: ProjectID, job: ActiveJob, bundleIdentifier: String) async throws {
@@ -1181,7 +1989,7 @@ final class WorkspaceModel: ObservableObject {
         tab.leaseOwner = owner
     }
 
-    private func stopActiveJob(_ tabID: ProjectID, finalOutcome: RunOutcome?) async {
+    private func stopActiveJob(_ tabID: ProjectID, finalOutcome: RunOutcome?, stopApplication: Bool = true) async {
         guard let tab = tab(for: tabID), let job = tab.activeJob else { return }
         // 退出等待已开始的停止完成，复用其结果，避免同时释放租约或删除临时目录。
         if tab.runPhase == .stopping { while tab.activeJob?.id == job.id && tab.runPhase == .stopping { try? await Task.sleep(for: .milliseconds(50)) }; return }
@@ -1189,13 +1997,22 @@ final class WorkspaceModel: ObservableObject {
         tab.statusMessage = "正在停止…"
         tab.processMonitorTask?.cancel()
         tab.processMonitorTask = nil
+        let stoppingTask = tab.orchestrationTask
         tab.orchestrationTask?.cancel()
         tab.orchestrationTask = nil
-        let physicalStopError = job.destination.physical == nil ? nil : await stopOwnedApplication(tab: tab, job: job)
+        let physicalStopError = !stopApplication || (job.destination.physical == nil && job.destination.android == nil) ? nil : await stopOwnedApplication(tab: tab, job: job)
         let executionIDs = tab.activeExecutionIDs
         await supervisor.cancelAll(executionIDs)
+        // Android 解码队列排空后再封存，避免退出时丢失管道尾部输出。
+        if job.destination.android != nil {
+            await stoppingTask?.value
+        }
+        if !stopApplication, let key = tab.leaseKey, let owner = tab.leaseOwner {
+            await registry.release(key: key, owner: owner)
+        }
         let simulatorStopError = job.destination.simulator == nil ? nil : await stopOwnedApplication(tab: tab, job: job)
         let stopError = physicalStopError ?? simulatorStopError
+        appendLiveBacktrace(tab: tab, job: job)
         if let directory = tab.temporaryDirectory { try? await temporaryDirectories.cleanup(directory, for: job.id) }
         tab.activeExecutionIDs.removeAll()
         tab.temporaryDirectory = nil
@@ -1204,7 +2021,7 @@ final class WorkspaceModel: ObservableObject {
         // 停止完成前提交本轮余下日志，再撤销作业身份以拒绝旧回调。
         flushRuntimeLogs(tab)
         tab.activeJob = nil
-        tab.appProcessState = stopError == nil ? .notRunning : .stateUnknown
+        tab.appProcessState = !stopApplication || job.androidLogsOnly ? .unknown : (stopError == nil ? .notRunning : .stateUnknown)
         tab.consoleSourceState = .stopped
         tab.unifiedSourceState = .stopped
         tab.runPhase = .finished
@@ -1212,19 +2029,28 @@ final class WorkspaceModel: ObservableObject {
         tab.runOutcome = stopError == nil ? finalOutcome : .failed
         tab.errorMessage = stopError?.localizedDescription
         tab.statusMessage = stopError == nil ? (finalOutcome == .cancelled ? "已取消" : "已停止，可以重新运行") : "停止未确认 · \(stopError?.localizedDescription ?? "未知错误")"
+        if !stopApplication || job.androidLogsOnly {
+            tab.statusMessage = "日志已断开"
+        }
         logArchive.finish(job.id.rawValue, status: tab.statusMessage)
     }
 
     private func failJob(tabID: ProjectID, job: ActiveJob, error: Error, startedAt: Date) async {
         // 取消旧任务时由停止流程负责清理，避免命令退出错误再次进入失败清理。
         guard !Task.isCancelled, let tab = tab(for: tabID), tab.activeJob?.id == job.id, tab.runPhase != .stopping else { return }
+        let failedLaunch = tab.runPhase == .launching && Self.mayHaveCrashedOnLaunch(error) ? tab.activeJob?.iosCrashLaunch : nil
+        let failureObservedAt = Date()
+        if failedLaunch != nil {
+            tab.runPhase = .stopping
+        }
         tab.processMonitorTask?.cancel()
         tab.processMonitorTask = nil
-        let physicalStopError = job.destination.physical == nil ? nil : await stopOwnedApplication(tab: tab, job: job)
+        let physicalStopError = job.destination.physical == nil && job.destination.android == nil ? nil : await stopOwnedApplication(tab: tab, job: job)
         let executionIDs = tab.activeExecutionIDs
         await supervisor.cancelAll(executionIDs)
         let simulatorStopError = job.destination.simulator == nil ? nil : await stopOwnedApplication(tab: tab, job: job)
         let stopError = physicalStopError ?? simulatorStopError
+        appendLiveBacktrace(tab: tab, job: job)
         if let directory = tab.temporaryDirectory { try? await temporaryDirectories.cleanup(directory, for: job.id) }
         tab.activeExecutionIDs.removeAll()
         tab.temporaryDirectory = nil
@@ -1235,17 +2061,39 @@ final class WorkspaceModel: ObservableObject {
         tab.runPhase = .finished
         tab.runEndedAt = Date()
         tab.runOutcome = .failed
-        let physicalStateUnknown = job.destination.physical != nil && (tab.appProcessState == .launching || Self.isUncertainPhysicalProcessError(error))
-        tab.appProcessState = stopError == nil && !physicalStateUnknown ? .notRunning : .stateUnknown
+        let physicalStateUnknown = (job.destination.physical != nil && (tab.appProcessState == .launching || Self.isUncertainPhysicalProcessError(error))) || (job.destination.android != nil && tab.appProcessState == .launching)
+        tab.appProcessState = job.androidLogsOnly ? .unknown : (stopError == nil && !physicalStateUnknown ? .notRunning : .stateUnknown)
         tab.consoleSourceState = .stopped
         tab.unifiedSourceState = .stopped
         tab.errorMessage = stopError.map { "\(error.localizedDescription)\n\($0.localizedDescription)" } ?? error.localizedDescription
         tab.statusMessage = "失败"
-        tab.showBuildPane = true
+        tab.showBuildPane = !job.androidLogsOnly
         // 构建成功摘要可能已自动隐藏，后续安装或运行失败仍需显示错误摘要。
         tab.showBuildSummary = true
-        tab.buildSummary = BuildSummary(outcome: .failed, duration: Date().timeIntervalSince(startedAt), lineCount: tab.buildLines.count, title: "运行失败", completedAt: Date())
-        logArchive.finish(job.id.rawValue, status: "失败：\(tab.lastRunError ?? error.localizedDescription)")
+        if !job.androidLogsOnly {
+            tab.buildSummary = BuildSummary(outcome: .failed, duration: Date().timeIntervalSince(startedAt), lineCount: tab.buildLines.count, title: "运行失败", completedAt: Date())
+        }
+        let failureStatus = "失败：\(tab.lastRunError ?? error.localizedDescription)"
+        if let failedLaunch {
+            checkCrashReport(tab: tab, job: job, launch: failedLaunch, processIdentifier: nil, exitedAt: failureObservedAt, fallbackStatus: failureStatus)
+        } else {
+            logArchive.finish(job.id.rawValue, status: failureStatus)
+        }
+    }
+
+    private static func mayHaveCrashedOnLaunch(_ error: Error) -> Bool {
+        if let physicalError = error as? PhysicalDeviceAdapterError {
+            switch physicalError {
+            case .processIdentityUnavailable, .launchFailed:
+                return true
+            default:
+                return false
+            }
+        }
+        if let simulatorError = error as? SimulatorAdapterError, case .processIdentityUnavailable = simulatorError {
+            return true
+        }
+        return false
     }
 
     private func stopOwnedApplication(tab: ProjectTabModel, job: ActiveJob) async -> Error? {
@@ -1253,6 +2101,24 @@ final class WorkspaceModel: ObservableObject {
         var stopError: Error?
         if let simulatorDestination = job.destination.simulator {
             do { try await simulator.terminate(bundleIdentifier: key.bundleIdentifier, destination: simulatorDestination) } catch { stopError = error }
+        } else if let destination = job.destination.android {
+            do {
+                if let expected = tab.activeJob?.androidProcess {
+                    if let current = try await android.processIdentity(package: key.bundleIdentifier, destination: destination) {
+                        guard current == expected else {
+                            throw AndroidRunnerError(message: "Android 进程已被替换，已拒绝停止其他运行。")
+                        }
+                        _ = try await android.query(["shell", "am", "force-stop", key.bundleIdentifier], destination: destination)
+                        guard try await android.processIdentity(package: key.bundleIdentifier, destination: destination) == nil else {
+                            throw AndroidRunnerError(message: "Android 应用停止后仍存在进程。")
+                        }
+                    }
+                } else if tab.appProcessState == .launching {
+                    throw AndroidRunnerError(message: "Android 启动尚未取得进程身份，请检查设备后刷新。")
+                }
+            } catch {
+                stopError = error
+            }
         } else if job.destination.physical != nil {
             if let ownership = tab.activeJob?.physicalOwnership, ownership.launchGeneration == job.generation, let directory = tab.temporaryDirectory {
                 do { try await physicalDevice.stop(ownership: ownership, terminateJSONURL: directory.appendingPathComponent("Terminate.json")) } catch { stopError = error }
@@ -1321,12 +2187,21 @@ final class WorkspaceModel: ObservableObject {
     }
 
     private func finishObservedProcess(tabID: ProjectID, job: ActiveJob, expectedProcessIdentifier: Int32, state: AppProcessState, message: String) async {
-        guard let tab = tab(for: tabID), tab.activeJob?.id == job.id, tab.activeJob?.generation == job.generation, tab.activeJob?.processIdentifier == expectedProcessIdentifier, tab.runPhase == .running else { return }
+        guard !Task.isCancelled, let tab = tab(for: tabID), let active = tab.activeJob, active.id == job.id, active.generation == job.generation, active.processIdentifier == expectedProcessIdentifier, tab.runPhase == .running else {
+            return
+        }
+        // 退出监视与 Console 回调共用结束入口，先接管收尾再释放资源。
+        tab.runPhase = .stopping
+        let exitedAt = Date()
         tab.processMonitorTask?.cancel()
         tab.processMonitorTask = nil
+        let endingTask = job.destination.android == nil ? nil : tab.orchestrationTask
+        endingTask?.cancel()
         let executionIDs = tab.activeExecutionIDs
         await supervisor.cancelAll(executionIDs)
+        await endingTask?.value
         if let key = tab.leaseKey, let owner = tab.leaseOwner, await registry.owns(key: key, owner: owner) { await registry.release(key: key, owner: owner) }
+        let hasLiveBacktrace = appendLiveBacktrace(tab: tab, job: job)
         if let directory = tab.temporaryDirectory { try? await temporaryDirectories.cleanup(directory, for: job.id) }
         tab.activeExecutionIDs.removeAll()
         tab.temporaryDirectory = nil
@@ -1338,14 +2213,85 @@ final class WorkspaceModel: ObservableObject {
         tab.consoleSourceState = .stopped
         tab.unifiedSourceState = .stopped
         tab.runPhase = .finished
-        tab.runEndedAt = Date()
-        tab.runOutcome = state == .exited ? .succeeded : .failed
-        tab.statusMessage = message
-        logArchive.finish(job.id.rawValue, status: message)
+        tab.runEndedAt = exitedAt
+        tab.runOutcome = state == .exited && !hasLiveBacktrace ? .succeeded : .failed
+        let status = hasLiveBacktrace ? "已崩溃 · 已记录 LLDB 堆栈" : message
+        tab.statusMessage = status
+        if state == .exited || hasLiveBacktrace, let launch = active.iosCrashLaunch {
+            checkCrashReport(tab: tab, job: job, launch: launch, processIdentifier: expectedProcessIdentifier, exitedAt: exitedAt, fallbackStatus: status, hasLiveBacktrace: hasLiveBacktrace)
+        } else {
+            logArchive.finish(job.id.rawValue, status: status)
+        }
+    }
+
+    private func checkCrashReport(tab: ProjectTabModel, job: ActiveJob, launch: IOSCrashLaunch, processIdentifier: Int32?, exitedAt: Date, fallbackStatus: String, hasLiveBacktrace: Bool = false) {
+        let previousMessage = tab.statusMessage
+        let pendingMessage = "\(previousMessage) · 正在检查崩溃报告…"
+        let archivedSequence = tab.nextLogSequence
+        let runID = job.id.rawValue
+        tab.statusMessage = pendingMessage
+        if hasLiveBacktrace {
+            logArchive.markCrashed(runID, status: fallbackStatus, endedAt: exitedAt)
+        }
+
+        // 释放设备后再查报告。若用户已开始下一轮，结果只追加到旧会话。
+        crashReportTasks[job.id] = Task { [weak self, weak tab] in
+            guard let self else {
+                return
+            }
+            defer {
+                self.crashReportTasks.removeValue(forKey: job.id)
+            }
+            guard let report = await self.crashReports.collect(launch: launch, processIdentifier: processIdentifier, exitedAt: exitedAt, waitForDelayedReport: hasLiveBacktrace), !Task.isCancelled else {
+                if let tab, tab.generation == job.generation, tab.statusMessage == pendingMessage {
+                    tab.statusMessage = previousMessage
+                }
+                self.logArchive.finish(runID, status: fallbackStatus, endedAt: exitedAt)
+                return
+            }
+
+            let reportLocation: String
+            do {
+                let url = try await self.logArchive.saveCrashReport(report.data, runID: runID)
+                reportLocation = "原始报告 \(url.path)"
+            } catch {
+                reportLocation = "原始报告保存失败 · \(error.localizedDescription)"
+            }
+            let currentTab = tab.flatMap { $0.generation == job.generation && $0.activeJob == nil && $0.runPhase == .finished ? $0 : nil }
+            let status = "已崩溃 · \(report.reason)"
+            let message = "崩溃堆栈 · \(report.reason) · PID \(report.processIdentifier)\n\(reportLocation)\n\n\(report.backtrace)"
+            let entry = RuntimeLogEntry(id: currentTab?.nextLogSequence ?? archivedSequence, timestamp: report.capturedAt, level: .fault, source: .system, subsystem: "XcodeRunner", category: "崩溃堆栈", process: launch.executableName, thread: "", message: Self.boundedText(message, maximumBytes: 64 * 1_024))
+            self.logArchive.appendRuntime(entry, runID: runID)
+            if let currentTab {
+                self.appendRuntimeEntry(entry, to: currentTab)
+                self.flushRuntimeLogs(currentTab)
+                currentTab.runOutcome = .failed
+                currentTab.statusMessage = status
+                if processIdentifier == nil {
+                    currentTab.errorMessage = nil
+                    currentTab.showBuildPane = false
+                }
+            }
+            self.logArchive.finish(runID, status: status, endedAt: exitedAt)
+        }
     }
 
     private func loadMetadata(for tabID: ProjectID) async {
         guard let tab = tab(for: tabID) else { return }
+        if tab.container.kind == .android {
+            tab.loadState = .loading
+            await syncAndroidStudioConfigurations(tab)
+            tab.metadata = ProjectMetadata(name: tab.container.displayName, schemes: [tab.androidConfiguration.task], configurations: ["Android"], targets: [])
+            tab.selectedScheme = tab.androidConfiguration.task
+            tab.selectedConfiguration = "Android"
+            if tab.selectedDestinationID.isEmpty {
+                tab.selectedDestinationID = destinationsFor(tab).first?.id ?? ""
+            }
+            tab.loadState = .ready
+            tab.statusMessage = tab.androidConfiguration.packageName.isEmpty ? "请填写 Android 运行配置" : "就绪"
+            persistWorkspace()
+            return
+        }
         tab.loadState = .loading
         tab.statusMessage = "正在读取工程…"
         do {
@@ -1356,7 +2302,7 @@ final class WorkspaceModel: ObservableObject {
             current.selectedScheme = metadata.schemes.contains(current.selectedScheme) ? current.selectedScheme : metadata.schemes.first(where: { $0 == metadata.name }) ?? metadata.schemes.first ?? ""
             current.selectedConfiguration = metadata.configurations.contains(current.selectedConfiguration) ? current.selectedConfiguration : metadata.configurations.first(where: { $0 == "Debug" }) ?? metadata.configurations.first ?? ""
             // 新打开项目沿用真机优先规则；设备尚未枚举时留空，等待刷新补齐。
-            if current.selectedDestinationID.isEmpty { current.selectedDestinationID = (destinations.first(where: { $0.physical != nil }) ?? destinations.first)?.id ?? "" }
+            if current.selectedDestinationID.isEmpty { current.selectedDestinationID = (destinationsFor(current).first(where: { $0.physical != nil }) ?? destinationsFor(current).first)?.id ?? "" }
             current.loadState = .ready
             current.statusMessage = "就绪"
             persistWorkspace()
@@ -1395,9 +2341,14 @@ final class WorkspaceModel: ObservableObject {
 
     private func appendBuildLines(_ lines: [String], stream: CommandStream, tabID: ProjectID, job: ActiveJob) {
         guard let tab = tab(for: tabID), tab.activeJob?.id == job.id, tab.activeJob?.generation == job.generation else { return }
+        appendBuildLines(lines, stream: stream, tab: tab, runID: job.id.rawValue)
+    }
+
+    // 设备作业与 Gradle 维护共享日志呈现，磁盘记录仍按各自作业 ID 隔离。
+    private func appendBuildLines(_ lines: [String], stream: CommandStream, tab: ProjectTabModel, runID: UUID) {
         let prefix = stream == .stderr ? "stderr │ " : ""
         let boundedLines = lines.filter { !$0.isEmpty }.map { Self.boundedText(prefix + $0, maximumBytes: 64 * 1_024) }
-        logArchive.appendBuild(boundedLines, runID: job.id.rawValue)
+        logArchive.appendBuild(boundedLines, runID: runID)
         tab.appendBuildDiagnostics(boundedLines, firstLine: tab.droppedBuildLineCount + tab.buildLines.count)
         tab.buildLines.append(contentsOf: boundedLines)
         tab.buildPayloadBytes += boundedLines.reduce(0) { $0 + $1.utf8.count }
@@ -1426,7 +2377,12 @@ final class WorkspaceModel: ObservableObject {
     }
 
     private func appendRuntimeEntry(_ entry: RuntimeLogEntry, to tab: ProjectTabModel) {
-        let boundedEntry = RuntimeLogEntry(id: entry.id, timestamp: entry.timestamp, level: entry.level, source: entry.source, subsystem: Self.boundedText(entry.subsystem, maximumBytes: 8 * 1_024), category: Self.boundedText(entry.category, maximumBytes: 8 * 1_024), process: Self.boundedText(entry.process, maximumBytes: 8 * 1_024), thread: Self.boundedText(entry.thread, maximumBytes: 8 * 1_024), message: Self.boundedText(entry.message, maximumBytes: 64 * 1_024))
+        // 来源只在采集入口补齐，后续刷新、过滤和设备选择都不改变已有日志归属。
+        var origin = entry.fileOrigin
+        if origin == nil, let job = tab.activeJob, let bundle = job.bundleIdentifier, !bundle.isEmpty {
+            origin = RuntimeLogFileOrigin(destination: job.destination, bundleIdentifier: entry.packageName ?? bundle)
+        }
+        let boundedEntry = RuntimeLogEntry(id: entry.id, timestamp: entry.timestamp, level: entry.level, source: entry.source, subsystem: Self.boundedText(entry.subsystem, maximumBytes: 8 * 1_024), category: Self.boundedText(entry.category, maximumBytes: 8 * 1_024), process: Self.boundedText(entry.process, maximumBytes: 8 * 1_024), thread: Self.boundedText(entry.thread, maximumBytes: 8 * 1_024), message: Self.boundedText(entry.message, maximumBytes: 64 * 1_024), packageName: entry.packageName.map { Self.boundedText($0, maximumBytes: 8 * 1_024) }, fileOrigin: origin)
         // 保存采集入口的记录，不等待 UI 发布，确保清空待发布队列也不丢磁盘日志。
         if let job = tab.activeJob {
             logArchive.appendRuntime(boundedEntry, runID: job.id.rawValue)
@@ -1501,7 +2457,7 @@ final class WorkspaceModel: ObservableObject {
     }
 
     private static func runtimePayloadSize(_ entry: RuntimeLogEntry) -> Int {
-        entry.subsystem.utf8.count + entry.category.utf8.count + entry.process.utf8.count + entry.thread.utf8.count + entry.message.utf8.count + 64
+        entry.subsystem.utf8.count + entry.category.utf8.count + entry.process.utf8.count + entry.thread.utf8.count + entry.message.utf8.count + (entry.packageName?.utf8.count ?? 0) + 64
     }
 
     private func reconcileSimulatorConsoleExit(tabID: ProjectID, job: ActiveJob, destination: SimulatorDestination, message: String?) async {
@@ -1588,7 +2544,7 @@ final class WorkspaceModel: ObservableObject {
     }
 
     private func makeRunContext(for tab: ProjectTabModel) -> (scheme: String, configuration: String, destination: RunDestination)? {
-        guard tab.loadState == .ready, !tab.selectedScheme.isEmpty, !tab.selectedConfiguration.isEmpty, let destination = destinations.first(where: { $0.id == tab.selectedDestinationID }) else { return nil }
+        guard tab.loadState == .ready, !tab.selectedScheme.isEmpty, !tab.selectedConfiguration.isEmpty, let destination = destinationsFor(tab).first(where: { $0.id == tab.selectedDestinationID }) else { return nil }
         return (tab.selectedScheme, tab.selectedConfiguration, destination)
     }
 
@@ -1612,8 +2568,8 @@ final class WorkspaceModel: ObservableObject {
         guard !ProcessInfo.processInfo.arguments.contains("--design-preview") else { return }
         #endif
         let persistedTabs = tabs.map { tab in
-            // 保留旧存储格式兼容性，但不再保存设备，确保每次启动重新按真机优先选择。
-            return PersistedProjectTab(path: tab.container.url.path, kind: tab.container.kind, selectedScheme: tab.selectedScheme.isEmpty ? nil : tab.selectedScheme, selectedConfiguration: tab.selectedConfiguration.isEmpty ? nil : tab.selectedConfiguration, selectedDestinationID: nil, customTitle: tab.customTitle)
+            // Android 恢复设备和日志包名；iOS 仍在启动后按真机优先选择。
+            return PersistedProjectTab(path: tab.container.url.path, kind: tab.container.kind, selectedScheme: tab.selectedScheme.isEmpty ? nil : tab.selectedScheme, selectedConfiguration: tab.selectedConfiguration.isEmpty ? nil : tab.selectedConfiguration, selectedDestinationID: tab.container.kind == .android ? tab.selectedDestinationID : nil, customTitle: tab.customTitle, androidConfiguration: tab.container.kind == .android ? tab.androidConfiguration : nil, androidProfileConfigurations: tab.container.kind == .android ? tab.androidProfileConfigurations : nil, selectedAndroidProfileID: tab.container.kind == .android ? tab.selectedAndroidProfileID : nil, androidLogPackageName: tab.container.kind == .android ? tab.androidLogPackageName : nil, autoAttachDebugger: tab.container.kind == .android ? nil : tab.autoAttachDebugger)
         }
         WorkspacePersistence.save(PersistedWorkspace(tabs: persistedTabs, selectedProjectPath: selectedTab?.container.url.path))
     }
@@ -1627,7 +2583,9 @@ final class WorkspaceModel: ObservableObject {
         case "xcworkspace":
             kind = .workspace
         default:
-            return nil
+            let manager = FileManager.default
+            guard manager.fileExists(atPath: resolved.appendingPathComponent("gradlew").path), ["settings.gradle", "settings.gradle.kts"].contains(where: { manager.fileExists(atPath: resolved.appendingPathComponent($0).path) }) else { return nil }
+            kind = .android
         }
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: resolved.path, isDirectory: &isDirectory), isDirectory.boolValue else { return nil }

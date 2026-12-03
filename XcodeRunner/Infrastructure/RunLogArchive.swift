@@ -123,7 +123,7 @@ final class RunLogArchive: @unchecked Sendable {
     }
 
     func appendRuntime(_ entry: RuntimeLogEntry, runID: UUID) {
-        enqueue(.runtime(entry), runID: runID, bytes: entry.message.utf8.count + entry.subsystem.utf8.count + entry.category.utf8.count + entry.process.utf8.count + entry.thread.utf8.count + 1024)
+        enqueue(.runtime(entry), runID: runID, bytes: entry.message.utf8.count + entry.subsystem.utf8.count + entry.category.utf8.count + entry.process.utf8.count + entry.thread.utf8.count + (entry.packageName?.utf8.count ?? 0) + 1024)
     }
 
     func appendBuild(_ lines: [String], runID: UUID) {
@@ -238,7 +238,33 @@ final class RunLogArchive: @unchecked Sendable {
         }
     }
 
-    func finish(_ id: UUID, status: String) {
+    func saveCrashReport(_ data: Data, runID: UUID) async throws -> URL {
+        try await perform {
+            let folder = self.folder(runID)
+            try self.requireRegularFile(folder.appendingPathComponent(ArchivedLogKind.runtime.filename))
+            let url = folder.appendingPathComponent("Crash.ips")
+            try data.write(to: url, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            return url
+        }
+    }
+
+    func markCrashed(_ id: UUID, status: String, endedAt: Date) {
+        queue.async {
+            guard let writer = self.writers[id] else {
+                return
+            }
+            writer.run.status = status
+            writer.run.endedAt = endedAt
+            do {
+                try self.save(writer.run)
+            } catch {
+                writer.onError("暂时无法保存崩溃状态 · \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func finish(_ id: UUID, status: String, endedAt: Date? = nil) {
         queue.async {
             // 尾批次可能还在等待合并定时器，必须先落盘再关闭本轮文件。
             self.flushPending()
@@ -249,7 +275,7 @@ final class RunLogArchive: @unchecked Sendable {
                 self.budgetLock.unlock()
             }
             guard let writer = self.writers[id] else { return }
-            writer.run.endedAt = Date()
+            writer.run.endedAt = endedAt ?? Date()
             writer.run.status = status
             do {
                 try writer.build.synchronize()

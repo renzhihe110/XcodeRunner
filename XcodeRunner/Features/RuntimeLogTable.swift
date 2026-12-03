@@ -4,8 +4,8 @@ import SwiftUI
 // MARK: - Virtualized AppKit table with optional in-row message wrapping.
 struct RuntimeLogTable: NSViewRepresentable {
     // 设置菜单与原生表格共用列定义，保持名称、顺序和初始宽度一致。
-    // 列标识符保持不变，仅统一表头与显示列菜单的中文名称。
-    static let columns: [(identifier: String, title: String, width: CGFloat)] = [("time", "时间", 128), ("level", "等级", 44), ("subsystem", "子系统", 90), ("category", "分类", 80), ("process", "进程", 80), ("thread", "线程", 86), ("message", "正文", 700)]
+    // 时间与等级预留完整日期和文字宽度，更新时再按字号调整最小值。
+    static let columns: [(identifier: String, title: String, width: CGFloat)] = [("time", "时间", 210), ("level", "等级", 90), ("subsystem", "子系统", 90), ("category", "分类", 80), ("process", "进程", 80), ("thread", "线程", 86), ("message", "正文", 700)]
     // 外观变化刷新原生绘制与已缓存的单元格，保留日志、选区和阅读位置。
     @Environment(\.colorScheme) private var colorScheme
     let entries: [RuntimeLogEntry]
@@ -20,6 +20,9 @@ struct RuntimeLogTable: NSViewRepresentable {
     let currentFindID: UInt64?
     let findNavigationRevision: Int
     let isCurrentSession: () -> Bool
+    // 历史阅读器沿用默认 nil，仅工程页注入文件导出入口。
+    var exportFile: ((String, RuntimeLogEntry) -> Void)? = nil
+    var isExportingFile = false
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeNSView(context: Context) -> NSScrollView {
         let table = RuntimeTableView()
@@ -31,6 +34,8 @@ struct RuntimeLogTable: NSViewRepresentable {
         table.intercellSpacing = .zero
         table.allowsMultipleSelection = true
         table.allowsEmptySelection = true
+        // 明确区分选择与链接打开，避免复制 URL 时误跳转。
+        table.toolTip = "单击选择整条，拖动选择文字；⌘ + 单击打开链接。复制后保持当前位置。"
         table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         table.delegate = context.coordinator
         table.dataSource = context.coordinator
@@ -65,7 +70,7 @@ struct RuntimeLogTable: NSViewRepresentable {
         var entryIDs: [UInt64] = []
         // 字号变化触发完整重排，避免复用旧字体或旧行高。
         private var fontSize: CGFloat = 12
-        // CGColor 等级点需要随外观重建，不能只依赖动态 NSColor 自动重绘。
+        // 外观变化时刷新已缓存的等级文字和行背景颜色。
         private var colorScheme: ColorScheme?
         private var singleLineHeight: CGFloat { let font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular); return max(24, ceil(font.ascender - font.descender + font.leading) + 8) }
         private var wrapsMessages = false
@@ -89,7 +94,10 @@ struct RuntimeLogTable: NSViewRepresentable {
         weak var tableView: NSTableView?
         private let timestampFormatter: DateFormatter
         override init() {
-            timestampFormatter = DateFormatter(); timestampFormatter.dateFormat = "HH:mm:ss.SSS"
+            // 固定公历格式，完整展示日期和毫秒时间。
+            timestampFormatter = DateFormatter()
+            timestampFormatter.locale = Locale(identifier: "en_US_POSIX")
+            timestampFormatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
             super.init()
             // 用与 Message 相同的原生文本单元测量，行高缓存随宽度和换行开关失效。
             measurementCell.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
@@ -100,6 +108,7 @@ struct RuntimeLogTable: NSViewRepresentable {
         func update(_ value: RuntimeLogTable) {
             snapshot = value
             guard !isTrackingSelection, let table = tableView, let scroll = table.enclosingScrollView else { return }
+            table.toolTip = value.exportFile == nil ? "单击选择整条，拖动选择文字；⌘ + 单击打开链接。复制后保持当前位置。" : "单击选择整条，拖动选择文字；右键或 ⌘ + 单击路径导出到下载目录（Android 支持目录），⌘ + 单击网页链接打开网页。"
             // 在改列宽之前记录阅读位置，并屏蔽原生列调整触发的递归更新。
             isApplyingSnapshot = true
             defer { isApplyingSnapshot = false }
@@ -111,7 +120,19 @@ struct RuntimeLogTable: NSViewRepresentable {
             let appearanceChanged = colorScheme != value.colorScheme
             colorScheme = value.colorScheme
             if appearanceChanged { table.backgroundColor = NSColor(RunnerPalette.content); scroll.backgroundColor = NSColor(RunnerPalette.content); table.headerView?.needsDisplay = true }
-            let columnsChanged = visibleColumns != value.visibleColumns
+            // 按当前字号预留完整时间和等级文字宽度，保留用户主动加宽的列。
+            let metadataFont = NSFont.monospacedSystemFont(ofSize: value.fontSize, weight: .regular)
+            var metadataWidthChanged = false
+            for (identifier, sample, padding) in [("time", "2000-12-31 23:59:59.999", CGFloat(40)), ("level", "UNKNOWN", CGFloat(20))] {
+                if let column = table.tableColumns.first(where: { $0.identifier.rawValue == identifier }) {
+                    let minimum = ceil((sample as NSString).size(withAttributes: [.font: metadataFont]).width) + padding
+                    let width = max(column.width, minimum)
+                    metadataWidthChanged = metadataWidthChanged || width != column.width
+                    column.minWidth = minimum
+                    column.width = width
+                }
+            }
+            let columnsChanged = visibleColumns != value.visibleColumns || metadataWidthChanged
             if columnsChanged { for column in table.tableColumns { column.isHidden = !value.visibleColumns.contains(column.identifier.rawValue) }; let metadataWidth = table.tableColumns.filter { !$0.isHidden && $0.identifier.rawValue != "message" }.reduce(CGFloat.zero) { $0 + $1.width }; if let message = table.tableColumns.first(where: { $0.identifier.rawValue == "message" }) { message.width = max(message.minWidth, scroll.contentSize.width - metadataWidth) }; table.tile(); visibleColumns = value.visibleColumns }
             let identifiers = value.entries.map(\.id)
             let width = table.tableColumns.first { $0.identifier.rawValue == "message" }?.width ?? 700
@@ -138,7 +159,7 @@ struct RuntimeLogTable: NSViewRepresentable {
                 scroll.contentView.scroll(to: restored); scroll.reflectScrolledClipView(scroll.contentView)
             }
             // 只刷新现有视图，避免 reloadData 重新估算变高日志导致滚动位置跳动。
-            if appearanceChanged { table.enumerateAvailableRowViews { rowView, row in guard self.entries.indices.contains(row) else { return }; let entry = self.entries[row]; rowView.backgroundColor = NSColor(row % 2 == 0 ? RunnerPalette.content : RunnerPalette.chrome.opacity(0.55)); if let logRow = rowView as? LogRowView { logRow.accentColor = NSColor(entry.level.displayColor) }; rowView.needsDisplay = true; for column in table.tableColumns.indices { guard let cell = table.view(atColumn: column, row: row, makeIfNecessary: false) else { continue }; if let message = cell as? LogMessageCell { let wraps = self.wrapsMessages || entry.id == self.currentFindID; let text = wraps ? entry.message : String(entry.message.prefix(while: { $0 != "\n" && $0 != "\r" })); message.configure(text, level: entry.level, wraps: wraps, fontSize: self.fontSize, selection: self.textRanges?[entry.id], highlighter: self.highlighter); message.showFind(self.findText, active: entry.id == self.currentFindID) } else if let metadata = cell as? LogTextCell { metadata.field.textColor = NSColor(RunnerPalette.text) } else if table.tableColumns[column].identifier.rawValue == "level" { cell.subviews.first?.layer?.backgroundColor = NSColor(entry.level.displayColor).cgColor } } } }
+            if appearanceChanged { table.enumerateAvailableRowViews { rowView, row in guard self.entries.indices.contains(row) else { return }; let entry = self.entries[row]; rowView.backgroundColor = NSColor(row % 2 == 0 ? RunnerPalette.content : RunnerPalette.chrome.opacity(0.55)); if let logRow = rowView as? LogRowView { logRow.accentColor = NSColor(entry.level.displayColor) }; rowView.needsDisplay = true; for column in table.tableColumns.indices { guard let cell = table.view(atColumn: column, row: row, makeIfNecessary: false) else { continue }; if let message = cell as? LogMessageCell { let wraps = self.wrapsMessages || entry.id == self.currentFindID; let text = wraps ? entry.displayMessage : String(entry.displayMessage.prefix(while: { $0 != "\n" && $0 != "\r" })); message.configure(text, level: entry.level, wraps: wraps, fontSize: self.fontSize, selection: self.textRanges?[entry.id], highlighter: self.highlighter); message.showFind(self.findText, active: entry.id == self.currentFindID) } else if let metadata = cell as? LogTextCell { metadata.field.textColor = NSColor(table.tableColumns[column].identifier.rawValue == "level" ? entry.level.displayColor : RunnerPalette.text) } } } }
             let rows = rowIndexes(for: value.selectedIDs)
             // 过滤、淘汰或清空后只保留仍然可见且选中的原文范围。
             if let textRanges { let valid = value.selectedIDs.intersection(identifiers); let retained = textRanges.filter { valid.contains($0.key) }; self.textRanges = retained.isEmpty ? nil : retained; refreshTextSelection() }
@@ -167,7 +188,22 @@ struct RuntimeLogTable: NSViewRepresentable {
             guard let clickedID = logID(at: clickedRow), let clickedIndex = entryIDs.firstIndex(of: clickedID) else { textRanges = nil; refreshTextSelection(); table.deselectAll(nil); return }
             // 正文无修饰键拖动按字符选择；修饰键和其他列继续使用原有整行多选。
             let modifiers = event.modifierFlags.intersection([.shift, .command, .control, .option])
-            if modifiers.isEmpty, let cell = messageCell(at: clickedRow), cell.frame.contains(cell.superview?.convert(event.locationInWindow, from: nil) ?? .zero) { trackTextSelection(event, row: clickedRow, cell: cell); return }
+            // Command 仅在点击链接时用于打开；其他位置继续沿用整行多选。
+            if let cell = messageCell(at: clickedRow), cell.frame.contains(cell.superview?.convert(event.locationInWindow, from: nil) ?? .zero) {
+                // 文件路径优先按原设备导出，拖动或新会话均取消本次点击动作。
+                if modifiers == .command, event.clickCount == 1, snapshot?.exportFile != nil, entries[clickedRow].fileOrigin != nil, let file = cell.fileReference(at: event.locationInWindow) {
+                    trackFileClick(file, entry: entries[clickedRow], cell: cell, window: window)
+                    return
+                }
+                if modifiers == .command, event.clickCount == 1, let url = cell.url(at: event.locationInWindow) {
+                    trackLinkClick(url, cell: cell, window: window)
+                    return
+                }
+                if modifiers.isEmpty {
+                    trackTextSelection(event, row: clickedRow, cell: cell)
+                    return
+                }
+            }
             textRanges = nil; refreshTextSelection()
             let original = tableSelection
             let extending = event.modifierFlags.contains(.shift)
@@ -189,21 +225,118 @@ struct RuntimeLogTable: NSViewRepresentable {
                 select(through: index)
             }
         }
+        // 等待同一链接上的松手才打开；任何拖动都取消跳转，并保留原有选区。
+        private func trackLinkClick(_ url: URL, cell: LogMessageCell, window: NSWindow) {
+            var dragged = false
+            while let event = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
+                if event.type == .leftMouseUp {
+                    if !dragged, cell.url(at: event.locationInWindow) == url, snapshot?.isCurrentSession() == true {
+                        NSWorkspace.shared.open(url)
+                    }
+                    return
+                }
+                dragged = true
+            }
+        }
+
+        // 右键命中的行决定文件列表；已有文字选区仅在改选其他行时清理。
+        func contextMenu(for event: NSEvent) -> NSMenu? {
+            guard let table = tableView else {
+                return nil
+            }
+            let row = table.row(at: table.convert(event.locationInWindow, from: nil))
+            if entries.indices.contains(row), !table.selectedRowIndexes.contains(row) {
+                textRanges = nil
+                table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                refreshTextSelection()
+            }
+            guard !table.selectedRowIndexes.isEmpty else {
+                return nil
+            }
+            table.window?.makeFirstResponder(table)
+            let menu = NSMenu()
+            menu.autoenablesItems = false
+            menu.addItem(RuntimeFileMenuItem("复制") { [weak self] in self?.copyLogs() })
+            if entries.indices.contains(row), entries[row].fileOrigin != nil, snapshot?.exportFile != nil {
+                let entry = entries[row]
+                var seen = Set<String>()
+                let files = RuntimeLogFileReference.references(in: entry.displayMessage).filter { seen.insert($0.path).inserted }
+                if !files.isEmpty {
+                    menu.addItem(.separator())
+                }
+                for file in files {
+                    let item = RuntimeFileMenuItem("导出到下载：" + URL(fileURLWithPath: file.path).lastPathComponent) { [weak self] in
+                        self?.export(path: file.path, entry: entry)
+                    }
+                    item.toolTip = file.path
+                    item.isEnabled = snapshot?.isExportingFile != true
+                    menu.addItem(item)
+                }
+            }
+            return menu
+        }
+
+        private func trackFileClick(_ file: RuntimeLogFileReference, entry: RuntimeLogEntry, cell: LogMessageCell, window: NSWindow) {
+            var dragged = false
+            while let event = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
+                if event.type == .leftMouseUp {
+                    if !dragged, cell.fileReference(at: event.locationInWindow)?.path == file.path {
+                        export(path: file.path, entry: entry)
+                    }
+                    return
+                }
+                dragged = true
+            }
+        }
+
+        private func export(path: String, entry: RuntimeLogEntry) {
+            guard snapshot?.isCurrentSession() == true, snapshot?.isExportingFile != true else {
+                return
+            }
+            snapshot?.exportFile?(path, entry)
+        }
         // 只访问当前命中的单元格，字符命中与正文显示共用 TextKit 排版，支持中文和组合字符。
         private func messageCell(at row: Int) -> LogMessageCell? { guard let table = tableView, let column = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "message" }) else { return nil }; return table.view(atColumn: column, row: row, makeIfNecessary: true) as? LogMessageCell }
         private func textOffset(for event: NSEvent, in cell: LogMessageCell) -> Int { cell.layoutSubtreeIfNeeded(); return min((cell.textView.string as NSString).length, cell.textView.characterIndexForInsertion(at: cell.textView.convert(event.locationInWindow, from: nil))) }
         // 仅给可见单元格绘制字符选区，滚动复用时由 viewFor 同步，不重建整张表。
         private func refreshTextSelection() { guard let table = tableView else { return }; let visible = table.rows(in: table.visibleRect); guard visible.location != NSNotFound else { return }; for row in visible.location..<NSMaxRange(visible) { if let cell = messageCell(at: row), let id = logID(at: row) { cell.showSelection(textRanges?[id]) } } }
         // 普通点击仍选择整行；拖动精确到字符，双击按原生词边界选择，跨行只复制首尾截取和中间原文。
-        private func trackTextSelection(_ event: NSEvent, row: Int, cell: LogMessageCell) { guard let table = tableView, let window = table.window else { return }; let clickedURL = event.clickCount == 1 ? cell.url(at: event.locationInWindow) : nil; var dragged = false; let offset = textOffset(for: event, in: cell); let initial = event.clickCount > 1 ? cell.textView.selectionRange(forProposedRange: NSRange(location: offset, length: 0), granularity: event.clickCount > 2 ? .selectByParagraph : .selectByWord) : NSRange(location: offset, length: 0); anchorID = entries[row].id; textRanges = event.clickCount > 1 ? [entries[row].id: initial] : nil; table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false); refreshTextSelection(); while let next = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) { if next.type == .leftMouseUp {
-                    // 仅同一链接上的单击打开浏览器；拖选、双击选词不触发跳转。
-                    if !dragged, let clickedURL, cell.url(at: next.locationInWindow) == clickedURL, snapshot?.isCurrentSession() == true {
-                        NSWorkspace.shared.open(clickedURL)
-                    }
+        private func trackTextSelection(_ event: NSEvent, row: Int, cell: LogMessageCell) {
+            guard let table = tableView, let window = table.window else {
+                return
+            }
+            let offset = textOffset(for: event, in: cell)
+            let initial = event.clickCount > 1 ? cell.textView.selectionRange(forProposedRange: NSRange(location: offset, length: 0), granularity: event.clickCount > 2 ? .selectByParagraph : .selectByWord) : NSRange(location: offset, length: 0)
+            anchorID = entries[row].id
+            textRanges = event.clickCount > 1 ? [entries[row].id: initial] : nil
+            table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            refreshTextSelection()
+            while let next = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
+                if next.type == .leftMouseUp {
                     break
                 }
-                dragged = true
-                table.autoscroll(with: next); let point = table.convert(next.locationInWindow, from: nil); let hitRow = table.row(at: point); let endRow = entries.indices.contains(hitRow) ? hitRow : (point.y < 0 ? 0 : entries.count - 1); guard let endCell = messageCell(at: endRow) else { continue }; let endOffset = textOffset(for: next, in: endCell); let forwards = endRow > row || (endRow == row && endOffset >= initial.location); let startOffset = forwards ? initial.location : NSMaxRange(initial); var ranges: [UInt64: NSRange] = [:]; for index in min(row, endRow)...max(row, endRow) { let length = (entries[index].message as NSString).length; let lower = index == min(row, endRow) ? (forwards ? startOffset : endOffset) : 0; let upper = index == max(row, endRow) ? (forwards ? max(endOffset, index == row ? NSMaxRange(initial) : 0) : startOffset) : length; ranges[entries[index].id] = NSRange(location: min(lower, length), length: max(0, min(upper, length) - min(lower, length))) }; textRanges = ranges; table.selectRowIndexes(IndexSet(integersIn: min(row, endRow)...max(row, endRow)), byExtendingSelection: false); refreshTextSelection() } }
+                table.autoscroll(with: next)
+                let point = table.convert(next.locationInWindow, from: nil)
+                let hitRow = table.row(at: point)
+                let endRow = entries.indices.contains(hitRow) ? hitRow : (point.y < 0 ? 0 : entries.count - 1)
+                guard let endCell = messageCell(at: endRow) else {
+                    continue
+                }
+                let endOffset = textOffset(for: next, in: endCell)
+                let forwards = endRow > row || (endRow == row && endOffset >= initial.location)
+                let startOffset = forwards ? initial.location : NSMaxRange(initial)
+                var ranges: [UInt64: NSRange] = [:]
+                for index in min(row, endRow)...max(row, endRow) {
+                    let length = (entries[index].displayMessage as NSString).length
+                    let lower = index == min(row, endRow) ? (forwards ? startOffset : endOffset) : 0
+                    let upper = index == max(row, endRow) ? (forwards ? max(endOffset, index == row ? NSMaxRange(initial) : 0) : startOffset) : length
+                    ranges[entries[index].id] = NSRange(location: min(lower, length), length: max(0, min(upper, length) - min(lower, length)))
+                }
+                textRanges = ranges
+                table.selectRowIndexes(IndexSet(integersIn: min(row, endRow)...max(row, endRow)), byExtendingSelection: false)
+                refreshTextSelection()
+            }
+        }
         // Binding 写入不会刷新旧 View 的缓存值；变化后只接受 SwiftUI 发来的新快照。
         private func endSelection() { isTrackingSelection = false; if !commitSelection(), let snapshot { update(snapshot) } }
         @discardableResult private func commitSelection() -> Bool {
@@ -219,8 +352,8 @@ struct RuntimeLogTable: NSViewRepresentable {
         func copyLogs() {
             guard let snapshot, snapshot.isCurrentSession() else { return }
             let selection = tableSelection
-            // 字符复制直接截取原始正文，不混入列信息或省略号，完整保留换行和缩进。
-            let messages = snapshot.entries.filter { selection.contains($0.id) }.compactMap { entry -> String? in guard let textRanges else { return entry.message }; guard let range = textRanges[entry.id], NSMaxRange(range) <= (entry.message as NSString).length else { return nil }; return (entry.message as NSString).substring(with: range) }
+            // 字符复制与显示正文使用相同范围，隐藏 iOS 前缀编号后仍准确保留选中文字、换行和缩进。
+            let messages = snapshot.entries.filter { selection.contains($0.id) }.compactMap { entry -> String? in guard let textRanges else { return entry.displayMessage }; guard let range = textRanges[entry.id], NSMaxRange(range) <= (entry.displayMessage as NSString).length else { return nil }; return (entry.displayMessage as NSString).substring(with: range) }
             let copiedText = messages.joined(separator: "\n")
             guard !copiedText.isEmpty else { return }
             NSPasteboard.general.clearContents()
@@ -234,7 +367,7 @@ struct RuntimeLogTable: NSViewRepresentable {
             guard entries.indices.contains(row), wrapsMessages || entries[row].id == currentFindID else { return singleLineHeight }
             let entry = entries[row]
             if let height = rowHeights[entry.id] { return height }
-            measurementCell.stringValue = entry.message
+            measurementCell.stringValue = entry.displayMessage
             let height = max(singleLineHeight, ceil(measurementCell.cellSize(forBounds: NSRect(x: 0, y: 0, width: max(1, messageWidth - 12), height: CGFloat.greatestFiniteMagnitude)).height) + 8)
             rowHeights[entry.id] = height
             return height
@@ -248,37 +381,26 @@ struct RuntimeLogTable: NSViewRepresentable {
         func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
             guard entries.indices.contains(row), let identifier = tableColumn?.identifier else { return nil }
             let entry = entries[row]
-            if identifier.rawValue == "level" {
-                let cell = NSView()
-                let dot = NSView()
-                dot.wantsLayer = true
-                dot.layer?.backgroundColor = NSColor(entry.level.displayColor).cgColor
-                dot.layer?.cornerRadius = 4
-                dot.translatesAutoresizingMaskIntoConstraints = false
-                dot.setAccessibilityLabel(entry.level.displayName)
-                dot.setAccessibilityElement(true)
-                cell.addSubview(dot)
-                NSLayoutConstraint.activate([dot.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 16), dot.topAnchor.constraint(equalTo: cell.topAnchor, constant: 8), dot.widthAnchor.constraint(equalToConstant: 8), dot.heightAnchor.constraint(equalToConstant: 8)])
-                return cell
-            }
             // 正文立即显示，高亮异步更新颜色；显示、命中和复制始终使用完整原文。
-            if identifier.rawValue == "message" { let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? LogMessageCell ?? LogMessageCell(identifier: identifier); let wraps = wrapsMessages || entry.id == currentFindID; let text = wraps ? entry.message : String(entry.message.prefix(while: { $0 != "\n" && $0 != "\r" })); cell.configure(text, level: entry.level, wraps: wraps, fontSize: fontSize, selection: textRanges?[entry.id], highlighter: highlighter); cell.showFind(findText, active: entry.id == currentFindID); return cell }
+            if identifier.rawValue == "message" { let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? LogMessageCell ?? LogMessageCell(identifier: identifier); let wraps = wrapsMessages || entry.id == currentFindID; let text = wraps ? entry.displayMessage : String(entry.displayMessage.prefix(while: { $0 != "\n" && $0 != "\r" })); cell.configure(text, level: entry.level, wraps: wraps, fontSize: fontSize, selection: textRanges?[entry.id], highlighter: highlighter); cell.showFind(findText, active: entry.id == currentFindID); return cell }
             let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? LogTextCell ?? LogTextCell(identifier: identifier)
             let text: String
             switch identifier.rawValue {
             case "time": text = timestampFormatter.string(from: entry.timestamp)
+            // 等级同时使用明确文字与颜色，避免只能依赖圆点辨认。
+            case "level": text = entry.displayLevel
             case "subsystem": text = entry.subsystem.isEmpty ? "—" : entry.subsystem
             case "category": text = entry.category.isEmpty ? "—" : entry.category
             case "process": text = entry.process.isEmpty ? "—" : entry.process
             case "thread": text = entry.thread.isEmpty ? "—" : entry.thread
-            default: text = wrapsMessages ? entry.message : String(entry.message.prefix(while: { $0 != "\n" && $0 != "\r" }))
+            default: text = wrapsMessages ? entry.displayMessage : String(entry.displayMessage.prefix(while: { $0 != "\n" && $0 != "\r" }))
             }
             // 仅 Message 可换行，元数据保持单行并对齐日志顶部。
             cell.wrapsMessage = identifier.rawValue == "message" && wrapsMessages
             // 元数据保持原有文本样式，正文高亮由独立单元格处理。
             // 元数据字号跟随正文，保留原有等宽与系统字体的区分。
             cell.field.font = identifier.rawValue == "subsystem" || identifier.rawValue == "category" || identifier.rawValue == "process" ? NSFont.systemFont(ofSize: fontSize) : NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
-            cell.field.textColor = NSColor(RunnerPalette.text)
+            cell.field.textColor = NSColor(identifier.rawValue == "level" ? entry.level.displayColor : RunnerPalette.text)
             cell.field.stringValue = text
             cell.toolTip = identifier.rawValue == "message" ? nil : text
             return cell
@@ -344,7 +466,9 @@ private final class RuntimeTableView: NSTableView {
     override func selectAll(_ sender: Any?) { guard window?.firstResponder === self else { super.selectAll(sender); return }; selectionCoordinator?.selectAllLogs() }
     @objc func copy(_ sender: Any?) { guard window?.firstResponder === self else { return }; selectionCoordinator?.copyLogs() }
     // 右键菜单复用当前选区和快捷键复制路径，不改变已拖选的文字。
-    override func menu(for event: NSEvent) -> NSMenu? { guard !selectedRowIndexes.isEmpty else { return nil }; window?.makeFirstResponder(self); let menu = NSMenu(); let item = menu.addItem(withTitle: "复制", action: #selector(copy(_:)), keyEquivalent: ""); item.target = self; return menu }
+    override func menu(for event: NSEvent) -> NSMenu? {
+        selectionCoordinator?.contextMenu(for: event)
+    }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard window?.firstResponder === self else { return super.performKeyEquivalent(with: event) }
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
@@ -353,6 +477,18 @@ private final class RuntimeTableView: NSTableView {
         return super.performKeyEquivalent(with: event)
     }
     override func keyDown(with event: NSEvent) { if performKeyEquivalent(with: event) { return }; super.keyDown(with: event) }
+}
+
+// 原生菜单项持有本次动作，日志追加不替换正在跟踪的文件列表。
+private final class RuntimeFileMenuItem: NSMenuItem {
+    private let handler: () -> Void
+    init(_ title: String, handler: @escaping () -> Void) {
+        self.handler = handler
+        super.init(title: title, action: #selector(invoke), keyEquivalent: "")
+        target = self
+    }
+    required init(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+    @objc private func invoke() { handler() }
 }
 
 // Native header and row colors avoid the platform's purple selection and header tint.
@@ -372,8 +508,14 @@ private final class LogRowView: NSTableRowView {
     var isFindTarget = false { didSet { needsDisplay = true } }
     private func drawFindTarget() { if isFindTarget { NSColor(RunnerPalette.teal).setStroke(); let path = NSBezierPath(rect: bounds.insetBy(dx: 1, dy: 1)); path.lineWidth = 2; path.stroke() } }
     override func drawBackground(in dirtyRect: NSRect) { backgroundColor.setFill(); bounds.fill(); NSColor(RunnerPalette.rowSeparator).setFill(); NSRect(x: 20, y: bounds.height - 1, width: max(0, bounds.width - 40), height: 1).fill(); drawFindTarget() }
-    // 指示条放在所有可见列的最小文字缩进（8 点）之前，避免隐藏 Time 列后覆盖正文。
-    override func drawSelection(in dirtyRect: NSRect) { NSColor(RunnerPalette.detail).setFill(); bounds.fill(); accentColor.setFill(); NSRect(x: 2, y: 2, width: 3, height: bounds.height - 2).fill(); drawFindTarget() }
+    // 整行蓝底与正文着色分开绘制，全选时清楚标示范围，同时保留语法颜色和查找描边。
+    override func drawSelection(in dirtyRect: NSRect) {
+        NSColor(RunnerPalette.logSelectionBackground).setFill()
+        bounds.fill()
+        accentColor.setFill()
+        NSRect(x: 2, y: 2, width: 3, height: bounds.height - 2).fill()
+        drawFindTarget()
+    }
     override var isEmphasized: Bool { get { false } set {} }
 }
 
@@ -382,7 +524,8 @@ private final class LogMessageCell: NSTableCellView {
     let textView = LogMessageTextView(frame: .zero)
     // 在点击时识别当前行链接，避免逐帧扫描大日志；只允许网页协议。
     private static let urlDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
-    func url(at windowPoint: NSPoint) -> URL? {
+    // 文件与网页共用字符命中，点击空白或已隐藏的截断文字不会触发操作。
+    private func characterIndex(at windowPoint: NSPoint) -> Int? {
         layoutSubtreeIfNeeded()
         guard let layout = textView.layoutManager, let container = textView.textContainer else { return nil }
         let point = textView.convert(windowPoint, from: nil)
@@ -392,7 +535,18 @@ private final class LogMessageCell: NSTableCellView {
         layout.ensureLayout(for: container)
         let glyph = layout.glyphIndex(for: local, in: container)
         guard glyph < layout.numberOfGlyphs, layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container).contains(local) else { return nil }
-        let index = layout.characterIndexForGlyph(at: glyph)
+        return layout.characterIndexForGlyph(at: glyph)
+    }
+    func fileReference(at windowPoint: NSPoint) -> RuntimeLogFileReference? {
+        guard let index = characterIndex(at: windowPoint) else {
+            return nil
+        }
+        return RuntimeLogFileReference.references(in: textView.string).first { NSLocationInRange(index, $0.range) }
+    }
+    func url(at windowPoint: NSPoint) -> URL? {
+        guard let index = characterIndex(at: windowPoint) else {
+            return nil
+        }
         let text = textView.string
         let matches = Self.urlDetector?.matches(in: text, range: NSRange(location: 0, length: (text as NSString).length)) ?? []
         guard let match = matches.first(where: { NSLocationInRange(index, $0.range) }), let url = match.url, let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return nil }

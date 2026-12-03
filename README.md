@@ -7,15 +7,21 @@ Xcode Runner 是一个原生 macOS 多项目运行与日志工作台。它使用
 ## 当前可用能力
 
 - 顶部项目 Tab，可同时打开多个 `.xcodeproj` 或 `.xcworkspace` 并独立保存选中的 Scheme、Configuration 和 Simulator；物理设备选择不跨进程持久化。
-- 固定使用 Xcode 26.5（17F42）；版本或首次启动组件不匹配时禁止 Run。
-- 只枚举可用的 iOS 26.5 Simulator，不创建、删除、克隆或下载 Runtime。
+- 支持 Xcode 26.5 与 27.0；命令行版本与当前 Xcode 安装信息不一致，或首次启动组件未准备完成时禁止 Run。
+- 枚举当前所有可用的 iOS Simulator（包括 iOS 27.0），按实际 Runtime 显示系统版本；不创建、删除、克隆或下载 Runtime。
 - Simulator Run 执行 Build → 产物核验 → Boot → Install → Console Launch → PID 对账 → Unified Log。
 - 首次点击 Run 后按钮变为“重新 Run”，编译或运行期间保持可用；再次点击先安全停止当前任务，再完整编译、安装并启动。清理期间连续点击合并为一次请求，Stop 或退出应用会取消待执行的重新 Run；设备、工具链或进程归属不满足条件时仍禁止运行。
 - Physical Run 执行真机 Build → 产物核验 → 停止已有 App → Install → Console Launch → 精确主可执行路径的 PID 对账，并记录成功安装的产物。
 - 工具栏“直接启动”支持当前真机：读取当前 Scheme / Configuration 的 Bundle ID 与可执行名称，查询设备上的已安装 App，停止已有主进程后重新启动并采集 Console；不编译、不安装、不要求本地 App 产物或 Runner 安装记录。未安装时明确报错，不自动回退 Run；使用的是设备当前版本。
 - Quick Restart 支持 Simulator 和真机，复用当前进程生命周期内同一项目、Scheme、Configuration 和设备的最近成功安装，跳过 Build 与 Install；真机会重新查询安装路径与版本，安全停止旧进程并重新连接 Console。更改选择或重启 Xcode Runner 后需先 Run，停止失败或进程身份不明时禁止继续重启。
+- Runner 启动的 iOS App 退出后会在后台查找本次运行的系统崩溃报告。匹配后将异常堆栈写入当前运行日志和历史日志，并在日志中提供原始 `.ips` 的保存路径。
+- iOS 工具栏的「自动 Attach」按项目保存，默认关闭。开启后，普通 Run 会先附加 LLDB 再让 App 执行。发生崩溃时，在运行日志搜索 `LLDB 崩溃堆栈`，系统生成的 `.ips` 仍会随本次运行收集。
 - Stop 仅取消当前项目当前 generation 登记的命令；物理设备 Stop 会先复验 device、bundle、PID、executable 与 launch generation，只对仍归属于本轮的进程执行 SIGTERM，且只在归属保持不变时允许升级 SIGKILL。
 - Runtime 支持 Level、Source 和文本筛选；Build 输出与 Runtime 日志分区显示。
+- iOS 和 Android 工具栏均提供“清除构建”，主按钮执行当前模式，右侧下拉切换“标准 Clean／深度清理”；每个标签独立选择，重启默认标准。标准模式使用当前 Scheme／配置和平台执行 `xcodebuild clean`，或使用当前工程 Wrapper/JDK 执行 `gradlew clean`，无需连接设备。深度模式在标准 Clean 成功后，再将当前工程对应的 DerivedData 移到废纸篓（iOS，可恢复），或删除工程根目录 `.gradle`（Android）；不删除源码、全局 Gradle 依赖缓存或设备 App。DerivedData 通过实际 Build Settings 和 workspace 归属记录核对；空缓存尚无归属文件时仅接受标准根目录下符合当前工程名称与缓存哈希的路径，自定义路径无法安全确认时明确失败。清理输出实时显示并独立归档，“停止”可取消命令；缓存删除开始后会等待文件操作结束。清理会失效快速重启记录，不清空运行日志。
+- Android 工程工具栏独有“同步”（Gradle Sync）和“Kill Gradle”。同步使用当前工程 Wrapper、JDK 与 `assemble` 变体，刷新配置与编译／运行依赖并下载外部制品，不生成 APK、不安装、不要求设备连接，也不执行 Android Studio 的 IDE 模型导入。输出实时进入构建日志并独立归档；“停止”可取消同步。
+- Kill Gradle 强制结束当前用户的所有版本 Gradle Daemon、Wrapper／CLI 构建客户端及 Gradle Worker，会中断其他工程和 Android Studio 正在进行的 Gradle 任务；不会匹配普通 Java App 或 Android Studio 主进程。执行期间禁止新建 Runner Gradle 作业，无 Gradle 进程时提示“未发现 Gradle 进程”。
+- 实时运行日志主过滤框支持 `package:mine level:error`、`package:com.example tag:MyTag`、`message:"request failed" -tag:Noise`。各字段条件取交集，可与普通文本及筛选面板组合；level 匹配指定及更严重等级，支持 verbose/debug/info/warn/error/assert（不区分大小写）。package:mine 表示当前采集会话的 App，包名快照仅对新版采集的 Android 主进程日志可用，旧记录无包名时不匹配。暂不支持 OR、括号、正则；历史日志搜索仍按整次运行正文匹配。
 - Build 页面提供实时 error／warning 诊断列表，可按等级筛选并显示文件、行号和说明；点击诊断暂停自动滚动，定位并高亮对应的原始输出。有明确源码路径和行号时，可通过“打开源码”在 Xcode 中定位该行；无位置的工具错误仍可查看原始日志。
 - Build 工具栏“导出日志…”将当前保留的全部 Build 输出保存为 UTF-8 `.log`，包含普通日志和 stderr 标识，不受诊断等级筛选影响。已淘汰的行无法导出，保存面板会提示淘汰数量。新 Build 清空旧诊断，日志淘汰同步移除对应诊断。
 - 物理设备当前只提供 App Console，Unified Log 保持禁用。
@@ -27,8 +33,13 @@ Xcode Runner 是一个原生 macOS 多项目运行与日志工作台。它使用
 - 磁盘历史保留的是采集入口按现有单条限制裁剪后的日志，不受列表容量、筛选和清空影响。后台待写数据预算为 16 MiB（包含正在写入的批次）；积压超限只丢弃当时无法入队的记录，队列腾出空间后自动继续保存后续日志，本轮仍提示保存不完整，实时显示继续。日志最多合并等待 50 ms，待写数据达到 256 KiB 时提前刷新，按完整记录批量写入以减少文件写入次数；实际文件写入失败才停止本轮保存。结束运行、读取历史快照和正常退出都会先刷新已入队的日志，强制结束或断电不能保证最后一批持久化。
 - 历史每页最多 1,000 条或 4 MiB，支持前后翻页；搜索覆盖所选运行的完整构建或运行日志文件，按当前日志类型分别搜索，匹配结果分页显示。修改关键词会回到第一页并取消旧搜索，后台扫描不阻塞实时日志写盘；不跨多次运行搜索。旧版本运行中尚未落盘的内存日志不会追溯补存。
 - 工作区保存项目位置、选择状态及自定义 Tab 标题，主过滤框另存全局最近五条历史。
+- 主过滤框提供常用查询补全：输入 `pack`、`lev` 或 `package:mine lev`，下拉显示匹配的命令/等级，仅替换查询末尾词并保留前面条件；引号内不触发。↑↓ 选择、Tab 接受补全、Enter 应用选中项、Esc 关闭，也可直接点击。历史查询单独标注“历史”，选择后恢复整条查询。
 
-## 真机网络抓包
+## 网络抓包
+
+工具栏“抓包”支持 **Instruments** 与 **SDK 实时** 两种模式，共用请求列表、详情和 HAR 导出。SDK 模式支持 iOS / Android，请按 [SDK 接入说明](SDK/README.md) 将组件加入开发 App；请求发起即显示，完成后补齐响应。Instruments 模式无需 SDK，仍在停止录制后展示。采集中不可切换模式。
+
+以下为 Instruments 模式说明：
 
 工具栏“抓包”与构建日志、运行日志在主窗口内切换，切换 Tab 不会停止采集或清空结果。以当前工程 Scheme 和真机作为目标。先在手机上打开开发 App，或使用 Runner 的“直接启动”，再点击“开始抓包”。采集本身不编译、安装、修改或重启目标 App，不安装抓包证书。
 
@@ -44,6 +55,10 @@ Xcode Runner 是一个原生 macOS 多项目运行与日志工作台。它使用
 界面操作与状态使用中文，保留 Run／重新 Run、Scheme、Debug 等已约定名称和工程配置值。顶部工程 Tab 是唯一的工程切换入口；工具栏“构建日志／运行日志”是唯一的显式日志页面切换入口。构建摘要只展示结果，查找等快捷操作仍可自动切回运行日志。
 
 日志阅读操作显示为“自动换行”“自动跟随”“回到最新”“包含”“排除”“清空日志”；修改显示文案不改变采集、筛选、复制及导出行为。
+
+运行工具栏保留独立的 Run、直接启动和快速重启入口，并常驻显示对应说明。Run 主按钮执行期间显示“正在编译／正在安装／正在启动”等当前阶段；允许重跑时显示“点击重新 Run”，点击仍会先安全停止旧任务再完整编译运行，清理期间重复请求仍合并。窄窗口可横向滚动工具栏访问所有入口。
+
+运行日志单击正文选择整条，拖动精确选择文字，可跨日志连续选择；复制保留首尾所选片段及中间完整正文、缩进和换行。普通单击链接只选择日志，`⌘ + 单击`才打开网页；`⌘ + 单击`非链接位置仍可增减整条选择。复制或取消选择后不自动恢复跟随，需手动点击“回到最新”或开启“自动跟随”。
 
 Runtime 使用单一“自动跟随”开关。关闭跟随或选中、查找日志后显示历史查看提示，并根据日志源区分接收中、连接中、异常、已停止和未开始状态。“回到最新”会清除日志选区，滚动至当前筛选结果末尾并重新开启跟随；新运行默认开启跟随。
 
@@ -67,8 +82,8 @@ Runtime 使用单一“自动跟随”开关。关闭跟随或选中、查找日
 ## 环境要求
 
 - 当前电脑的 macOS 26.x。
-- `/Applications/Xcode.app` 必须为 Xcode 26.5，Build 17F42。
-- 已安装至少一个可用的 iOS 26.5 Simulator。
+- `/Applications/Xcode.app` 必须为 Xcode 26.5 或 27.0。
+- 使用模拟器功能时，需已安装至少一个可用的 iOS Simulator。
 - 工程必须具有可共享 Scheme，并且该 Scheme 能唯一解析为一个 iOS Simulator App 产物。
 - 使用物理设备功能时，必须恰有一台有线连接、启用 Developer Mode 且具备 Launch Application 与 Process Control 能力的 iOS 设备；目标 App 必须已经安装且未由其他工具运行。
 
@@ -83,7 +98,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -project Xco
 open '.derived-data/Build/Products/Debug/Xcode Runner.app'
 ```
 
-也可以在 Xcode 26.5 中打开 `XcodeRunner.xcodeproj` 并运行 `XcodeRunner` Scheme。
+也可以在 Xcode 26.5 或 27.0 中打开 `XcodeRunner.xcodeproj` 并运行 `XcodeRunner` Scheme。
 
 只有修改 `project.yml` 后需要重新生成工程，此时先安装 XcodeGen，再在仓库目录执行 `xcodegen generate`。
 
@@ -92,21 +107,9 @@ open '.derived-data/Build/Products/Debug/Xcode Runner.app'
 - 物理设备 Run 会构建并安装当前项目；Quick Restart 只查询设备与 App、执行安全停止并重新启动 Console，不构建或安装。
 - 签名面板只读取本机签名身份和描述文件，不启用在线 Provisioning。只有点击「保存到工程」才写回工程签名设置。
 - Simulator Build 沿用工程原有设置，不进行隐藏的第二次 Build。
-- 不终止未知 PID，不按进程名批量终止；PID 变化时状态降级为 unknown 并跳过 terminate。
+- 设备 App 不终止未知 PID，不按进程名批量终止；PID 变化时状态降级为 unknown 并跳过 terminate。用户主动点击 Android 的 Kill Gradle 时，按 Gradle Java 主类强制结束当前用户的全部 Gradle 进程。
 - 临时结果目录属于单次 Job，权限为 0700；清理前校验路径、目录类型、当前用户与 manifest。
 - Xcode Runner 当前为未签名、非沙盒的内部工具，以便读取本地工程和运行 Xcode CLI；分发给其他机器前需要单独完成 Developer ID 签名与公证。
-
-### iOS 工程签名设置
-
-在主窗口选中 iOS 真机，点击「签名」。当前 Scheme 的 Run 使用主窗口选中的构建配置。切换到其他 Scheme 或 Archive 时，按对应 Scheme 文件的用途解析配置。共用同一 Target 和配置的 Scheme 会同时受到保存操作的影响。缺失 Scheme 文件、同名文件或无法唯一匹配目标时禁止保存并提示原因。
-
-打开 Run 配置时，Runner 根据真机 UDID、Bundle ID、描述文件有效期和本机证书及私钥预选 iOS 开发签名。优先原 Team，其次匹配更精确的 Bundle ID，再优先有效期更长的描述文件。跨 Team 时显示原 Team 和推荐 Team。无法读取真机 UDID、无法确定 Bundle ID 或没有匹配组合时保留原配置并提示原因。Archive 不自动预选。
-
-可以手动调整 Team、描述文件、证书或切回自动管理签名。不可用的描述文件会显示原因并阻止保存。点击「取消」不会修改工程。最终签名和 Capabilities 以 Xcode 构建结果为准。
-
-签名面板默认选择「当前工程的 App 和扩展（全部配置）」，包括 Debug、Release 和自定义配置，保存前会显示目标数量和配置名称。默认范围不修改静态库、框架、聚合 Target 或 Project 级默认值。切换 Scheme 或用途时恢复默认范围。也可以手动选择「当前配置」「当前 Target 的所有配置」或「当前工程的所有 Target 和配置」，最后一项包含框架和静态库等原生 Target。手动签名会检查范围内各配置的 Bundle ID，发现不兼容时阻止保存并指出配置。所有修改先在内存中完成校验，全部成功后一次性原子写入，失败不留下部分修改。
-
-「保存到工程」直接更新范围内配置的签名字段（含 iphoneos 条件），保留其他配置、模拟器条件与工程其余内容。描述文件用 UUID 精确指定。保存前进行外部修改快照检查和语义差异校验，再原子写入；复杂签名条件会拒绝保存并提示在 Xcode 编辑。不会创建或下载签名资源，也不会自动修改 Bundle ID。Workspace 根据 Scheme 引用自动定位具体工程；运行中不可打开签名编辑。
 
 ## 已手工验证
 
@@ -142,3 +145,39 @@ open '.derived-data/Build/Products/Debug/Xcode Runner.app'
 ## 许可证
 
 本项目采用 [MIT License](LICENSE)。
+
+## Android 工程（第一版）
+
+- 打开或拖入包含 `gradlew` 与 `settings.gradle` / `settings.gradle.kts` 的 Gradle 根目录。使用工程自己的 Wrapper，不修改工程构建脚本。
+- 点击“Android 配置”，填写单个构建任务（例如 `:app:assembleDebug`）、APK 路径（相对于根目录或绝对路径）、实际应用包名。Activity 留空时从已安装应用解析 Launcher；也可填写 `.MainActivity` 或完整类名。配置随工程保存。
+- 需要本机 Android SDK 的 platform-tools、build-tools 和工程兼容的 JDK。SDK 从 `ANDROID_HOME` / `ANDROID_SDK_ROOT` 或 `~/Library/Android/sdk` 读取；JAVA_HOME 可在工程配置中指定，留空使用环境变量或系统默认 JDK。SDK 环境变量需在启动 Runner 时生效。
+- 设备列表来自 `adb devices -l`，支持在线真机和已启动的 Android 模拟器；离线、未授权设备不列为可运行目标。Android 工程与 iOS 工程的设备列表互相隔离。
+- Run 执行 Gradle 构建、核对 APK 包名、`adb install -r`、停止已有同包应用、启动并采集应用 logcat。“直接启动”跳过构建安装；可停止后再次直接启动。操作始终绑定所选设备。
+- “连接日志 / 断开日志”可独立使用：选好上方设备，再搜索并选择“日志包名”，无需 Run、编译、安装或启动 App。断开日志不停止 App；App 未运行时保持等待，手动重启后继续收日志。设备与日志包名按项目保存，重启 Runner 后恢复；设备离线时保留选择，不自动切换到其他设备。
+- 包名列表来自所选设备当前用户的已安装应用，支持包含搜索（忽略大小写）和手动刷新。日志包名独立于构建参数中的包名；Run / 直接启动仍采集其运行配置对应的应用。
+- 采集按应用 UID 过滤，涵盖同 UID 的应用子进程，避免固定 PID 导致手动重启后断流。设备需支持 `logcat -v uid`；共享 UID 的多个应用无法可靠区分，会明确提示并拒绝连接。卸载重装或切换 Android 用户后需重新连接；设备断开时提示连接中断，可断开后重连。
+- 日志保留设备时间、级别、Tag、PID 与 TID，实时显示并沿用每次运行独立落盘、整次运行搜索、最近 40 次自动清理。不会清空设备的全局 logcat 缓冲区。
+- 停止前核对 PID 与进程启动时刻；设备断开或进程身份变化时显示未知状态，不继续停止其他运行。部分限制读取 `/proc` 的设备可能无法建立进程身份。
+- 当前只支持单 APK；暂不支持 split APK / AAB、隔离 UID 子进程日志、创建/启动模拟器、Android 截屏及无 SDK 抓包。构建需要先安装并配置好工程所需 SDK/JDK。
+
+Android 构建使用工程自身的 Gradle Wrapper，不强制 `--no-daemon`，也不附加 `clean`、`--rerun-tasks` 或缓存覆盖参数；Daemon、并行构建和缓存遵循 Gradle 工程/用户配置。与 Studio 复用 Daemon 还要求 Gradle 版本、JDK 和 JVM 参数兼容；仅保持 `--console=plain` 供日志显示。
+
+### Android Studio 运行配置
+
+Android 工程顶部的“运行配置”读取 `.idea/workspace.xml`、`.idea/runConfigurations/*.xml` 与 `.run/*.xml` 中保存的 Android App 配置，名称与 Studio 一致；同名共享配置优先。“刷新 Studio 配置”重新读取列表、模块及启动方式，不修改 Studio 文件。
+
+每个入口独立保存 Runner 的构建任务、APK 路径、包名及 JDK。Studio 的 Run Configuration 未保存这些最终构建参数，首次选择新入口后需在“构建参数”中核对填写。模块前缀可确认时提供默认 Debug 任务和标准 APK 路径作为起点；多 Flavor 工程需要改为实际变体（例如 `:demo:all_tool:assembleSetup64Debug`）。旧单份配置按完整模块任务前缀迁移，保留已有设置。
+
+支持默认 Launcher 与指定 Activity；启动入口在刷新时同步自 Studio。深链、清数据、Bundle 安装、特殊安装/启动参数及自定义 Before Launch 任务暂不执行，相关配置禁用运行并在构建参数页说明原因；仍可选择“手动配置”。运行期间禁止切换，已开始的作业使用独立快照。
+
+### iOS 工程签名设置
+
+在主窗口选中 iOS 真机，点击「签名」。当前 Scheme 的 Run 使用主窗口选中的构建配置。切换到其他 Scheme 或 Archive 时，按对应 Scheme 文件的用途解析配置。共用同一 Target 和配置的 Scheme 会同时受到保存操作的影响。缺失 Scheme 文件、同名文件或无法唯一匹配目标时禁止保存并提示原因。
+
+打开 Run 配置时，Runner 根据真机 UDID、Bundle ID、描述文件有效期和本机证书及私钥预选 iOS 开发签名。优先原 Team，其次匹配更精确的 Bundle ID，再优先有效期更长的描述文件。跨 Team 时显示原 Team 和推荐 Team。无法读取真机 UDID、无法确定 Bundle ID 或没有匹配组合时保留原配置并提示原因。Archive 不自动预选。
+
+可以手动调整 Team、描述文件、证书或切回自动管理签名。不可用的描述文件会显示原因并阻止保存。点击「取消」不会修改工程。最终签名和 Capabilities 以 Xcode 构建结果为准。
+
+签名面板默认选择「当前工程的 App 和扩展（全部配置）」，包括 Debug、Release 和自定义配置，保存前会显示目标数量和配置名称。默认范围不修改静态库、框架、聚合 Target 或 Project 级默认值。切换 Scheme 或用途时恢复默认范围。也可以手动选择「当前配置」「当前 Target 的所有配置」或「当前工程的所有 Target 和配置」，最后一项包含框架和静态库等原生 Target。手动签名会检查范围内各配置的 Bundle ID，发现不兼容时阻止保存并指出配置。所有修改先在内存中完成校验，全部成功后一次性原子写入，失败不留下部分修改。
+
+「保存到工程」直接更新范围内配置的签名字段（含 iphoneos 条件），保留其他配置、模拟器条件与工程其余内容。描述文件用 UUID 精确指定。保存前进行外部修改快照检查和语义差异校验，再原子写入；复杂签名条件会拒绝保存并提示在 Xcode 编辑。不会创建或下载签名资源，也不会自动修改 Bundle ID。Workspace 根据 Scheme 引用自动定位具体工程；运行中不可打开签名编辑。

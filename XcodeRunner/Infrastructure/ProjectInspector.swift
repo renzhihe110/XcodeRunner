@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 // MARK: - Project inspection errors
 
@@ -87,6 +88,92 @@ actor ProjectInspector {
     func loadBuildSettings(for container: ProjectContainer, scheme: String, configuration: String, destination: PhysicalDeviceDestination) async throws -> BuildSettings {
         let destinationValue = "platform=iOS,id=\(destination.id)"
         return try await loadBuildSettings(for: container, scheme: scheme, configuration: configuration, destinationValue: destinationValue, expectedPlatformName: "iphoneos")
+    }
+
+    // 从实际 Build Settings 定位工程缓存，拒绝按名称猜测 DerivedData 目录。
+    func derivedDataDirectory(for container: ProjectContainer, scheme: String, configuration: String, platform: String) async throws -> URL {
+        let arguments = ["xcodebuild"] + container.xcodebuildArguments + ["-scheme", scheme, "-configuration", configuration, "-destination", "generic/platform=\(platform)", "-showBuildSettings", "-json", "CODE_SIGNING_ALLOWED=NO"]
+        let spec = CommandSpec(id: ExecutionID(), label: "定位 DerivedData", executableURL: URL(fileURLWithPath: "/usr/bin/xcrun"), arguments: arguments, environment: CommandEnvironment.make(), currentDirectoryURL: container.url.deletingLastPathComponent())
+        let result = try await supervisor.run(spec)
+        try Task.checkCancellation()
+        guard result.exitCode == 0 else {
+            throw ProjectInspectionError.metadataFailed(Self.failureMessage(stderr: result.stderrText, fallback: "无法读取工程的构建缓存位置。"))
+        }
+        let rows = try JSONDecoder().decode([BuildSettingsRowDTO].self, from: result.stdout)
+        var candidates = Set<URL>()
+        for row in rows {
+            for key in ["BUILD_DIR", "OBJROOT"] {
+                guard let path = row.buildSettings[key], path.hasPrefix("/") else {
+                    continue
+                }
+                let build = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL.deletingLastPathComponent()
+                if build.lastPathComponent == "Build" {
+                    candidates.insert(build.deletingLastPathComponent().resolvingSymlinksInPath())
+                }
+            }
+        }
+        let matches = candidates.filter { (try? validateDerivedData($0, for: container)) != nil }
+        guard matches.count == 1, let directory = matches.first else {
+            throw ProjectInspectionError.metadataFailed("无法安全确认当前工程唯一的 DerivedData；未删除缓存。自定义构建目录可先使用标准 Clean。")
+        }
+        return directory
+    }
+
+    // 删除前复验目录类型、用户和 workspace 归属，不清除共享全局缓存或源码父目录。
+    func clearDerivedData(_ directory: URL, for container: ProjectContainer) throws {
+        try Task.checkCancellation()
+        guard FileManager.default.fileExists(atPath: directory.path) else {
+            return
+        }
+        try validateDerivedData(directory, for: container)
+        do {
+            // 整体移走缓存，避免逐项删除活动索引；保留废纸篓恢复入口。
+            try FileManager.default.trashItem(at: directory, resultingItemURL: nil)
+        } catch {
+            // 保留具体失败路径与底层文件错误，避免笼统的权限提示掩盖原因。
+            let failure = error as NSError
+            let path = failure.userInfo[NSFilePathErrorKey] as? String ?? directory.path
+            let underlying = failure.userInfo[NSUnderlyingErrorKey] as? NSError
+            throw ProjectInspectionError.metadataFailed("DerivedData 清理失败：\(path)\n\(failure.domain) \(failure.code)：\(failure.localizedDescription)\n\(underlying.map { "\($0.domain) \($0.code)：\($0.localizedDescription)" } ?? "")")
+        }
+    }
+
+    private func validateDerivedData(_ directory: URL, for container: ProjectContainer) throws {
+        let path = directory.standardizedFileURL
+        let source = container.url.deletingLastPathComponent().resolvingSymlinksInPath()
+        let defaultRoot = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true).appendingPathComponent("Library/Developer/Xcode/DerivedData", isDirectory: true).resolvingSymlinksInPath()
+        let pattern = "^" + NSRegularExpression.escapedPattern(for: container.displayName) + "-[a-z]{28}$"
+        let isDefaultCache = path.deletingLastPathComponent() == defaultRoot && path.lastPathComponent.range(of: pattern, options: .regularExpression) != nil
+        // 从当前 Build Settings 得到的标准缓存路径尚不存在时，无需删除任何内容。
+        if !FileManager.default.fileExists(atPath: path.path) {
+            guard isDefaultCache else {
+                throw ProjectInspectionError.metadataFailed("无法核对自定义缓存位置，请先使用标准 Clean。")
+            }
+            return
+        }
+        let values = try path.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        let attributes = try FileManager.default.attributesOfItem(atPath: path.path)
+        guard values.isDirectory == true, values.isSymbolicLink != true, path.resolvingSymlinksInPath() == path, path.path != "/", path != source, !source.path.hasPrefix(path.path + "/"), (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid() else {
+            throw ProjectInspectionError.metadataFailed("拒绝清除未通过路径或归属校验的 DerivedData：\(path.path)")
+        }
+        let infoURL = path.appendingPathComponent("info.plist")
+        // Xcode 查询在空缓存下只创建 Build/Logs；限定标准根目录、当前工程名和缓存哈希。
+        if !FileManager.default.fileExists(atPath: infoURL.path) {
+            guard isDefaultCache else {
+                throw ProjectInspectionError.metadataFailed("DerivedData 缺少工程归属记录，未清理自定义缓存。")
+            }
+            return
+        }
+        let data = try Data(contentsOf: infoURL)
+        let info = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        guard let workspace = info?["WorkspacePath"] as? String else {
+            throw ProjectInspectionError.metadataFailed("DerivedData 缺少工程归属记录，未删除缓存。")
+        }
+        let owner = URL(fileURLWithPath: workspace).resolvingSymlinksInPath()
+        let project = container.url.resolvingSymlinksInPath()
+        guard owner == project || (container.kind == .project && owner == project.appendingPathComponent("project.xcworkspace")) else {
+            throw ProjectInspectionError.metadataFailed("DerivedData 不属于当前工程，未删除缓存。")
+        }
     }
 
     private func loadBuildSettings(for container: ProjectContainer, scheme: String, configuration: String, destinationValue: String, expectedPlatformName: String) async throws -> BuildSettings {

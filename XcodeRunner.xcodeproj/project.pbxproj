@@ -17,17 +17,23 @@
 		8AF934BE21F85BC98C5DA477 /* WorkspaceModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = E14B5133532727E90A93F150 /* WorkspaceModel.swift */; };
 		8BF900429FC72B73D4CEC559 /* DeviceExecutionRegistry.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3C2CB8E13B310B0AAF21E6E0 /* DeviceExecutionRegistry.swift */; };
 		972AF8E9CD294229046CCD04 /* ProjectInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 167C1B8B4D180FBD6D527882 /* ProjectInspector.swift */; };
-		F09117000000000000000001 /* SigningEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = F09117000000000000000000; };
 		985945D6694BC196B260061D /* WorkspacePersistence.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7388D33AAC00301081AC76C3 /* WorkspacePersistence.swift */; };
 		AD8C04C6C134536843DF1DAA /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = 65AFE0FD3B0DF1950862114F /* Models.swift */; };
 		B74B0799E70024F85C989FCD /* SimulatorAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = D07ED63D45348690788DF070 /* SimulatorAdapter.swift */; };
 		BFA702373B3DDF2F5E9D0F14 /* AppTerminationDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD9F179B0D013D901B6202DB /* AppTerminationDelegate.swift */; };
 		C963F2098A319C0A18492A0F /* XcodeRunnerApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF71F95D11D755351E205D95 /* XcodeRunnerApp.swift */; };
 		ECC498C4BBE1FDBADB39EDE6 /* PhysicalDeviceAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA0E5771ECDB410C5E52D9C3 /* PhysicalDeviceAdapter.swift */; };
+		11AC8F5A0CA24752A724C190 /* IOSCrashReportCollector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2DB91C1B0B284D72AE9D0B91 /* IOSCrashReportCollector.swift */; };
+		3E7AA613F5B2407682C290B8 /* IOSLiveDebugger.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C3046CF7FDB4D889E61E20F /* IOSLiveDebugger.swift */; };
 		F09112000000000000000010 /* NetworkCaptureModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F09112000000000000000000 /* NetworkCaptureModel.swift */; };
 		F09112000000000000000011 /* NetworkCaptureView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F09112000000000000000001 /* NetworkCaptureView.swift */; };
 		F09113000000000000000010 /* RunLogArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = F09113000000000000000000 /* RunLogArchive.swift */; };
 		F09114000000000000000010 /* LogHistoryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F09114000000000000000000 /* LogHistoryView.swift */; };
+		F09115000000000000000001 /* AndroidAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = F09115000000000000000000; };
+		F09116000000000000000001 /* AndroidStudioConfigurations.swift in Sources */ = {isa = PBXBuildFile; fileRef = F09116000000000000000000; };
+		F09117000000000000000001 /* SigningEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = F09117000000000000000000; };
+		F09118000000000000000001 /* SDKCaptureClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = F09118000000000000000000; };
+		F09119000000000000000001 /* RuntimeLogFileExporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = F09119000000000000000000; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -35,7 +41,6 @@
 		05EDD07EAF52473E08052AA4 /* WorkspaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceView.swift; sourceTree = "<group>"; };
 		07817B40794F3C263F091589 /* ToolchainGate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolchainGate.swift; sourceTree = "<group>"; };
 		167C1B8B4D180FBD6D527882 /* ProjectInspector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectInspector.swift; sourceTree = "<group>"; };
-		F09117000000000000000000 /* SigningEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SigningEditor.swift; sourceTree = "<group>"; };
 		3C2CB8E13B310B0AAF21E6E0 /* DeviceExecutionRegistry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceExecutionRegistry.swift; sourceTree = "<group>"; };
 		4E38B068F2A6503B17D913DE /* RuntimeLogTable.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuntimeLogTable.swift; sourceTree = "<group>"; };
 		65AFE0FD3B0DF1950862114F /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
@@ -50,10 +55,17 @@
 		E14B5133532727E90A93F150 /* WorkspaceModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceModel.swift; sourceTree = "<group>"; };
 		E25A9C2E78C9F6FA2876AA7B /* TemporaryDirectoryManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TemporaryDirectoryManager.swift; sourceTree = "<group>"; };
 		FA0E5771ECDB410C5E52D9C3 /* PhysicalDeviceAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhysicalDeviceAdapter.swift; sourceTree = "<group>"; };
+		2DB91C1B0B284D72AE9D0B91 /* IOSCrashReportCollector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSCrashReportCollector.swift; sourceTree = "<group>"; };
+		5C3046CF7FDB4D889E61E20F /* IOSLiveDebugger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSLiveDebugger.swift; sourceTree = "<group>"; };
 		F09112000000000000000000 /* NetworkCaptureModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkCaptureModel.swift; sourceTree = "<group>"; };
 		F09112000000000000000001 /* NetworkCaptureView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkCaptureView.swift; sourceTree = "<group>"; };
 		F09113000000000000000000 /* RunLogArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunLogArchive.swift; sourceTree = "<group>"; };
 		F09114000000000000000000 /* LogHistoryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogHistoryView.swift; sourceTree = "<group>"; };
+		F09115000000000000000000 /* AndroidAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AndroidAdapter.swift; sourceTree = "<group>"; };
+		F09116000000000000000000 /* AndroidStudioConfigurations.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AndroidStudioConfigurations.swift; sourceTree = "<group>"; };
+		F09117000000000000000000 /* SigningEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SigningEditor.swift; sourceTree = "<group>"; };
+		F09118000000000000000000 /* SDKCaptureClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SDKCaptureClient.swift; sourceTree = "<group>"; };
+		F09119000000000000000000 /* RuntimeLogFileExporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuntimeLogFileExporter.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -118,12 +130,18 @@
 		E1A794188A7B09BC6A0F5816 /* Infrastructure */ = {
 			isa = PBXGroup;
 			children = (
+				F09116000000000000000000 /* AndroidStudioConfigurations.swift */,
+				F09117000000000000000000 /* SigningEditor.swift */,
+				F09118000000000000000000 /* SDKCaptureClient.swift */,
+				F09115000000000000000000 /* AndroidAdapter.swift */,
+				F09119000000000000000000 /* RuntimeLogFileExporter.swift */,
 				F09113000000000000000000 /* RunLogArchive.swift */,
 				8B34D3CBC0C591BEB4D284EF /* BuildProgress.swift */,
 				B6C03C99ADE51E63BAB083FC /* CommandSupervisor.swift */,
 				FA0E5771ECDB410C5E52D9C3 /* PhysicalDeviceAdapter.swift */,
+				2DB91C1B0B284D72AE9D0B91 /* IOSCrashReportCollector.swift */,
+				5C3046CF7FDB4D889E61E20F /* IOSLiveDebugger.swift */,
 				167C1B8B4D180FBD6D527882 /* ProjectInspector.swift */,
-				F09117000000000000000000 /* SigningEditor.swift */,
 				D07ED63D45348690788DF070 /* SimulatorAdapter.swift */,
 				E25A9C2E78C9F6FA2876AA7B /* TemporaryDirectoryManager.swift */,
 				07817B40794F3C263F091589 /* ToolchainGate.swift */,
@@ -202,6 +220,11 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				F09116000000000000000001 /* AndroidStudioConfigurations.swift in Sources */,
+				F09117000000000000000001 /* SigningEditor.swift in Sources */,
+				F09118000000000000000001 /* SDKCaptureClient.swift in Sources */,
+				F09115000000000000000001 /* AndroidAdapter.swift in Sources */,
+				F09119000000000000000001 /* RuntimeLogFileExporter.swift in Sources */,
 				F09114000000000000000010 /* LogHistoryView.swift in Sources */,
 				F09113000000000000000010 /* RunLogArchive.swift in Sources */,
 				F09112000000000000000011 /* NetworkCaptureView.swift in Sources */,
@@ -212,8 +235,9 @@
 				8BF900429FC72B73D4CEC559 /* DeviceExecutionRegistry.swift in Sources */,
 				AD8C04C6C134536843DF1DAA /* Models.swift in Sources */,
 				ECC498C4BBE1FDBADB39EDE6 /* PhysicalDeviceAdapter.swift in Sources */,
+				11AC8F5A0CA24752A724C190 /* IOSCrashReportCollector.swift in Sources */,
+				3E7AA613F5B2407682C290B8 /* IOSLiveDebugger.swift in Sources */,
 				972AF8E9CD294229046CCD04 /* ProjectInspector.swift in Sources */,
-				F09117000000000000000001 /* SigningEditor.swift in Sources */,
 				63E34B6B93927378590BDD1C /* RuntimeLogTable.swift in Sources */,
 				B74B0799E70024F85C989FCD /* SimulatorAdapter.swift in Sources */,
 				89C6B1D39382CD3E7537AC11 /* TemporaryDirectoryManager.swift in Sources */,

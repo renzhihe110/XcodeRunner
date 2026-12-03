@@ -11,6 +11,12 @@ struct NetworkCaptureView: View {
     @State private var showsBase64Decoder = false
     @State private var showsInstalledCapture = false
 
+    private var runDestination: RunDestination? {
+        workspace.destinations.first { $0.id == tab.selectedDestinationID }
+    }
+
+    private var isAndroid: Bool { tab.container.kind == .android }
+
     private var destination: PhysicalDeviceDestination? {
         workspace.destinations.first { $0.id == tab.selectedDestinationID }?.physical
     }
@@ -25,7 +31,7 @@ struct NetworkCaptureView: View {
                     if let entry = capture.entries.first(where: { $0.id == capture.selectedID }) {
                         HTTPRequestInspector(entry: entry)
                     } else {
-                        ContentUnavailableView("选择一条请求", systemImage: "network", description: Text("开始抓包后操作目标 App，停止录制即可查看请求。"))
+                        ContentUnavailableView("选择一条请求", systemImage: "network", description: Text(capture.mode == .sdk ? "连接已接入 SDK 的 App，请求发起后会实时显示。" : "开始抓包后操作目标 App，停止录制即可查看请求。"))
                     }
                 }.frame(minWidth: 570, maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -36,9 +42,19 @@ struct NetworkCaptureView: View {
                 }
                 Text(capture.message).lineLimit(2).textSelection(.enabled)
                 Spacer(minLength: 8)
-                Text("\(capture.entries.count) 条请求 · 最长 300 秒").monospacedDigit().fixedSize()
+                Text("\(capture.entries.count) 条请求 · \(capture.mode == .sdk ? "SDK 实时" : "最长 300 秒")").monospacedDigit().fixedSize()
             }.font(.callout).foregroundStyle(.secondary).padding(.horizontal, 18).padding(.vertical, 10)
         }.frame(maxWidth: .infinity, maxHeight: .infinity).background(RunnerPalette.window).preferredColorScheme(darkTheme ? .dark : .light)
+        .onAppear {
+            if isAndroid && !capture.isBusy {
+                capture.selectMode(.sdk)
+            }
+        }
+        .onChange(of: isAndroid) { _, android in
+            if android && !capture.isBusy {
+                capture.selectMode(.sdk)
+            }
+        }
         .sheet(isPresented: $showsInstalledCapture) {
             InstalledCapturePicker(capture: capture, tab: tab).environmentObject(workspace)
         }
@@ -51,26 +67,30 @@ struct NetworkCaptureView: View {
                 Image(systemName: "network").font(.title2).foregroundStyle(RunnerPalette.accent)
                 // 标题、目标和说明入口同排，说明使用浮层避免增加工具栏高度。
                 Text("网络抓包").font(.headline).fixedSize()
-                Text(capture.targetDescription == "尚未选择目标" ? "\(tab.selectedScheme) · \(destination?.name ?? "请选择真机")" : capture.targetDescription).font(.callout).foregroundStyle(.secondary).lineLimit(1).textSelection(.enabled)
+                Text(capture.targetDescription == "尚未选择目标" ? "\(tab.selectedScheme) · \(runDestination?.name ?? "请选择设备")" : capture.targetDescription).font(.callout).foregroundStyle(.secondary).lineLimit(1).textSelection(.enabled)
                 Button { showsScope.toggle() } label: {
                     Image(systemName: "info.circle")
-                }.buttonStyle(.plain).help("采集范围与说明 · 无需证书 · 停止后查看").accessibilityLabel("采集范围与说明")
+                }.buttonStyle(RunnerMotionButtonStyle()).help("采集范围与说明").accessibilityLabel("采集范围与说明")
                     .popover(isPresented: $showsScope) {
                         VStack(alignment: .leading, spacing: 10) {
                             Text("采集范围与说明").font(.headline)
-                            Text("适用于可调试 App 的 URLSession／CFNetwork 请求。Apple 会在设备级记录 HTTP 明文并写入设备系统日志，结束后最多持续 60 秒。本页面只展示能确认属于目标进程的请求。切换 Tab 不会停止采集，新录制会清空上次结果。")
-                            Text("无需证书 · 停止后查看").foregroundStyle(.secondary)
+                            Text(capture.mode == .sdk ? "需要在 iOS / Android 开发 App 接入 Runner SDK。请求发起即显示，完成后补齐；正文最多保留前 512 KiB。iOS 使用 URLSession/AFNetworking Hook，Android 使用 OkHttp 拦截器。切换 Tab 不会停止采集，断连后需重新开始。" : "适用于可调试 App 的 URLSession／CFNetwork 请求。Apple 会在设备级记录 HTTP 明文并写入设备系统日志，结束后最多持续 60 秒。本页面只展示能确认属于目标进程的请求。切换 Tab 不会停止采集，新录制会清空上次结果。")
+                            Text(capture.mode == .sdk ? "无需证书 · 需要接入 SDK · 实时显示" : "无需证书 · 停止后查看").foregroundStyle(.secondary)
                         }.font(.callout).padding(18).frame(width: 360)
                     }
                 Spacer()
                 // 独立选择设备上的开发包，不依赖当前 Scheme。
-                Button("已安装 App…") { showsInstalledCapture = true }.disabled(capture.isBusy)
+                if !isAndroid {
+                    Button("已安装 App…") { showsInstalledCapture = true }.disabled(capture.isBusy)
+                }
                 Button {
-                    if let destination {
+                    if capture.mode == .sdk, let runDestination {
+                        capture.startSDK(container: tab.container, scheme: tab.selectedScheme, configuration: tab.selectedConfiguration, destination: runDestination, bundleID: isAndroid ? tab.androidConfiguration.packageName : nil)
+                    } else if let destination {
                         capture.start(container: tab.container, scheme: tab.selectedScheme, configuration: tab.selectedConfiguration, destination: destination)
                     }
                 } label: { Label("开始抓包", systemImage: "record.circle") }
-                    .buttonStyle(.borderedProminent).disabled(capture.isBusy || destination == nil || tab.loadState != .ready || tab.isRefreshingSession || (tab.isBusy && tab.runPhase != .running))
+                    .buttonStyle(.borderedProminent).disabled(capture.isBusy || (capture.mode == .sdk ? (runDestination?.physical == nil && runDestination?.android == nil) : destination == nil) || tab.loadState != .ready || tab.isRefreshingSession || (tab.isBusy && tab.runPhase != .running))
                 Button(capture.isStopping ? "正在停止…" : "停止抓包", systemImage: "stop.fill") {
                     Task { await capture.stop() }
                 }.disabled(!capture.isBusy || capture.isStopping)
@@ -83,6 +103,15 @@ struct NetworkCaptureView: View {
                 }
                 Button("导出 HAR…", systemImage: "square.and.arrow.up") { capture.exportHAR() }.disabled(capture.isBusy || capture.entries.isEmpty)
             }.controlSize(.large)
+            // 两套采集共用阅读器；运行中锁定模式，避免中途切换误解结果来源。
+            HStack(spacing: 12) {
+                Picker("采集模式", selection: Binding(get: { capture.mode }, set: { capture.selectMode($0) })) {
+                    Text("Instruments").tag(NetworkCaptureMode.instruments).disabled(isAndroid)
+                    Text("SDK 实时").tag(NetworkCaptureMode.sdk)
+                }.pickerStyle(.segmented).frame(width: 250).disabled(capture.isBusy || isAndroid)
+                Text(capture.mode == .sdk ? "iOS / Android · 需接入 SDK · 请求发起即显示" : "iOS · 无需接入 SDK · 停止后查看")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
         }.padding(.horizontal, 18).padding(.vertical, 10).background(RunnerPalette.chrome)
     }
 
@@ -100,7 +129,7 @@ struct NetworkCaptureView: View {
                 }.width(48)
                 TableColumn("状态") { entry in
                     Text(entry.status).font(.callout.monospacedDigit()).foregroundStyle(entry.status.hasPrefix("2") ? RunnerPalette.success : RunnerPalette.warning)
-                }.width(42)
+                }.width(62)
                 TableColumn("请求") { entry in
                     VStack(alignment: .leading, spacing: 4) {
                         Text(URL(string: entry.url)?.host ?? entry.url).font(.callout.weight(.medium)).lineLimit(1)
@@ -140,9 +169,12 @@ private struct HTTPRequestInspector: View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     Text(entry.method).font(.callout.bold()).foregroundStyle(RunnerPalette.accent)
-                    Text("\(entry.status) · \(entry.duration)").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                    Text("\(entry.source) · \(entry.status) · \(entry.duration)").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
                     Spacer()
                     Button("复制 URL", systemImage: "link") { copy(entry.url) }.labelStyle(.iconOnly).help("复制完整 URL")
+                }
+                if !entry.captureNote.isEmpty {
+                    Text(entry.captureNote).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                 }
                 Text(entry.url).font(.system(size: 14, weight: .medium)).lineLimit(3).textSelection(.enabled).help(entry.url)
                 HStack {
@@ -455,7 +487,7 @@ private struct InstalledCapturePicker: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("抓取已安装 App").font(.title2.bold())
-            Text("支持 CI／同事提供的开发签名包。请先在手机上打开目标 App；无需本地工程，实际附加权限以设备校验为准。")
+            Text(capture.mode == .sdk ? "请选择已接入 RunnerCaptureKit 的开发 App，并先在手机上打开；连接时会核对包名与进程。" : "支持 CI／同事提供的开发签名包。请先在手机上打开目标 App；无需本地工程，实际附加权限以设备校验为准。")
                 .font(.callout).foregroundStyle(.secondary)
             Picker("设备", selection: $deviceID) {
                 Text("请选择设备").tag("")

@@ -26,6 +26,14 @@ enum SimulatorAdapterError: LocalizedError {
 
 private struct SimulatorListDTO: Decodable {
     let devices: [String: [SimulatorDeviceDTO]]
+    let runtimes: [SimulatorRuntimeDTO]
+}
+
+// Runtime 元数据提供准确的系统版本与可用状态，避免固定到单一 iOS 版本。
+private struct SimulatorRuntimeDTO: Decodable {
+    let identifier: String
+    let version: String
+    let isAvailable: Bool
 }
 
 private struct SimulatorDeviceDTO: Decodable {
@@ -45,15 +53,20 @@ actor SimulatorAdapter {
     }
 
     func destinations() async throws -> [SimulatorDestination] {
-        let result = try await supervisor.run(spec(label: "Simulator inventory", arguments: ["simctl", "list", "devices", "available", "--json"]))
+        // 一次读取设备与 Runtime，再仅保留当前可用的 iOS 模拟器。
+        let result = try await supervisor.run(spec(label: "Simulator inventory", arguments: ["simctl", "list", "--json"]))
         guard result.exitCode == 0 else { throw commandError(operation: "读取 Simulator", result: result) }
         guard let payload = try? JSONDecoder().decode(SimulatorListDTO.self, from: result.stdout) else { throw SimulatorAdapterError.commandFailed(operation: "读取 Simulator", exitCode: result.exitCode, details: "JSON schema 无法解析。") }
 
         return payload.devices.flatMap { runtimeIdentifier, devices in
-            guard runtimeIdentifier.hasSuffix(".iOS-26-5") else { return [SimulatorDestination]() }
+            guard runtimeIdentifier.hasPrefix("com.apple.CoreSimulator.SimRuntime.iOS-"), let runtime = payload.runtimes.first(where: { $0.identifier == runtimeIdentifier && $0.isAvailable }) else {
+                return [SimulatorDestination]()
+            }
             return devices.compactMap { device in
-                guard device.isAvailable != false else { return nil }
-                return SimulatorDestination(id: device.udid, name: device.name, runtimeIdentifier: runtimeIdentifier, runtimeVersion: "26.5", state: device.state)
+                guard device.isAvailable == true else {
+                    return nil
+                }
+                return SimulatorDestination(id: device.udid, name: device.name, runtimeIdentifier: runtimeIdentifier, runtimeVersion: runtime.version, state: device.state)
             }
         }.sorted { lhs, rhs in
             if lhs.state == rhs.state { return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending }
@@ -96,8 +109,13 @@ actor SimulatorAdapter {
         return identifier
     }
 
-    func launchConsoleSpec(bundleIdentifier: String, destination: SimulatorDestination, executionID: ExecutionID) -> CommandSpec {
-        spec(id: executionID, label: "Simulator console", arguments: ["simctl", "launch", "--console", "--terminate-running-process", destination.id, bundleIdentifier])
+    func launchConsoleSpec(bundleIdentifier: String, destination: SimulatorDestination, executionID: ExecutionID, waitForDebugger: Bool = false) -> CommandSpec {
+        var arguments = ["simctl", "launch", "--console", "--terminate-running-process"]
+        if waitForDebugger {
+            arguments.append("--wait-for-debugger")
+        }
+        arguments += [destination.id, bundleIdentifier]
+        return spec(id: executionID, label: "Simulator console", arguments: arguments)
     }
 
     func unifiedLogSpec(processIdentifier: Int32, destination: SimulatorDestination, executionID: ExecutionID) -> CommandSpec {

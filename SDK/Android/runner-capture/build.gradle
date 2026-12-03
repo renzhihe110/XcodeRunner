@@ -1,0 +1,15 @@
+// 复用宿主的 Android/Kotlin 插件版本与 OkHttp，不引入运行时网络栈副本。
+plugins {
+    id 'com.android.library'
+    id 'org.jetbrains.kotlin.android'
+}
+android {
+    namespace 'com.xcoderunner.capture'
+    compileSdk 35
+    defaultConfig {
+        minSdk 23
+    }
+}
+dependencies {
+    compileOnly 'com.squareup.okhttp3:okhttp:4.12.0'
+}

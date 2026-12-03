@@ -1,7 +1,14 @@
 import AppKit
 import Foundation
 
-// 只从带进程归属的 Instruments 原始记录建立请求，普通 HAR 不作为归属证据。
+// 两种采集模式共享记录；来源和完成状态不依赖 HTTP 状态码推断。
+enum NetworkCaptureMode: String, CaseIterable, Identifiable {
+    case instruments = "Instruments"
+    case sdk = "SDK 实时"
+    var id: String { rawValue }
+}
+
+// Instruments 校验 PID，SDK 校验设备、包名及 PID，普通 HAR 不作为归属证据。
 struct CapturedHTTPRequest: Identifiable, Sendable {
     let id: Int
     let method: String
@@ -11,6 +18,8 @@ struct CapturedHTTPRequest: Identifiable, Sendable {
     let requestDetails: HTTPMessageDetails
     let responseDetails: HTTPMessageDetails
     let json: Data
+    var source = "Instruments"
+    var captureNote = ""
 }
 
 // 正文与请求头分离保存；格式化只生成阅读副本，不改写原始 HAR 条目。
@@ -123,7 +132,7 @@ enum NetworkTraceReader {
     }
 
     // 正文缺失、二进制和展示裁剪均明确标注，不把缺失正文显示成空响应。
-    private static func details(_ value: [String: Any], isResponse: Bool) -> HTTPMessageDetails {
+    static func details(_ value: [String: Any], isResponse: Bool) -> HTTPMessageDetails {
         let headers = (value["headers"] as? [[String: Any]] ?? []).map { "\($0["name"] as? String ?? ""): \($0["value"] as? String ?? "")" }.joined(separator: "\n")
         let content = value[isResponse ? "content" : "postData"] as? [String: Any]
         // Apple 原生 HAR 使用 _textBase64 存放部分正文，优先保留标准 text 的原有语义。
@@ -157,6 +166,7 @@ enum NetworkTraceReader {
 // 全工作区共用一个采集会话，避免多项目同时打开设备级 HTTP 记录。
 @MainActor
 final class NetworkCaptureModel: ObservableObject {
+    @Published private(set) var mode: NetworkCaptureMode = .instruments
     @Published private(set) var isBusy = false
     @Published private(set) var isRecording = false
     @Published private(set) var isStopping = false
@@ -170,6 +180,149 @@ final class NetworkCaptureModel: ObservableObject {
     private var task: Task<Void, Never>?
     private var executionID: ExecutionID?
     private var stopRequested = false
+    private var sdkClient: SDKCaptureClient?
+    private var sdkRecords: [String: SDKCaptureRecord] = [:]
+    private var sdkBytes = 0
+
+    // 模式切换只允许空闲时执行；保留上一轮结果，下一次开始才清空。
+    func selectMode(_ selected: NetworkCaptureMode) {
+        guard !isBusy else { return }
+        mode = selected
+        message = selected == .sdk ? "请先在目标 App 接入 SDK 并启动，连接后实时显示请求。" : "先启动目标 App，停止 Instruments 录制后展示请求。"
+    }
+
+    func startSDK(container: ProjectContainer, scheme: String, configuration: String, destination: RunDestination, bundleID requestedBundleID: String? = nil) {
+        guard !isBusy else { return }
+        guard destination.physical != nil || destination.android != nil else {
+            message = "SDK 模式支持 iOS USB 真机和 adb 设备。"
+            return
+        }
+        mode = .sdk
+        isBusy = true
+        isStopping = false
+        stopRequested = false
+        entries = []
+        sdkRecords = [:]
+        sdkBytes = 0
+        diagnosticDirectory = nil
+        selectedID = nil
+        targetDescription = destination.name
+        message = "正在核对 SDK 目标身份…"
+        let client = SDKCaptureClient()
+        sdkClient = client
+        task = Task {
+            defer {
+                client.close()
+                finishSDKRecords()
+                sdkClient = nil
+                isBusy = false
+                isRecording = false
+                isStopping = false
+                task = nil
+            }
+            do {
+                let bundleID: String
+                let pid: Int32
+                let identifier: String
+                let platform: String
+                if let android = destination.android {
+                    guard let requestedBundleID, requestedBundleID.range(of: #"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$"#, options: .regularExpression) != nil else {
+                        throw NetworkCaptureError.message("请在 Android 运行配置中填写目标包名。")
+                    }
+                    bundleID = requestedBundleID
+                    let adapter = AndroidAdapter(supervisor: supervisor)
+                    let result = try await adapter.query(["shell", "pidof", bundleID], destination: android, allowFailure: true)
+                    let pids = result.stdoutText.split(whereSeparator: \.isWhitespace).compactMap { Int32($0) }
+                    guard result.exitCode == 0, pids.count == 1, let target = pids.first else {
+                        throw NetworkCaptureError.message("目标 Android 主进程未运行或无法唯一确定，请先打开目标 App。")
+                    }
+                    pid = target
+                    identifier = android.serial
+                    platform = "android"
+                } else if let physical = destination.physical {
+                    let adapter = PhysicalDeviceAdapter(supervisor: supervisor)
+                    identifier = try await adapter.instrumentsDeviceIdentifier(physical)
+                    if let requestedBundleID {
+                        bundleID = requestedBundleID
+                    } else {
+                        bundleID = try await ProjectInspector(supervisor: supervisor).loadBuildSettings(for: container, scheme: scheme, configuration: configuration, destination: physical).bundleIdentifier
+                    }
+                    pid = try await adapter.captureProcess(bundleIdentifier: bundleID, destination: physical).processIdentifier
+                    platform = "ios"
+                } else {
+                    return
+                }
+                try Task.checkCancellation()
+                guard !stopRequested else { return }
+                targetDescription = "\(bundleID) · PID \(pid) · \(destination.name)"
+                message = "正在连接目标 SDK…"
+                try await client.run(deviceID: identifier, platform: platform, bundleID: bundleID, pid: pid, onReady: {
+                    self.isRecording = true
+                    self.message = "SDK 已连接，请在 App 中触发请求；响应完成后自动补齐。"
+                }, onEvent: { envelope in
+                    try self.ingestSDK(envelope, platform: platform)
+                })
+            } catch {
+                if !stopRequested {
+                    message = "SDK 采集结束：\(error.localizedDescription)"
+                }
+            }
+            if stopRequested {
+                message = "SDK 抓包已停止，保留 \(entries.count) 条请求；未完成请求已标注。"
+            }
+        }
+    }
+
+    // 同一 SDK 请求 ID 对应固定行号，响应不会改变选择或生成重复请求。
+    private func ingestSDK(_ envelope: SDKCaptureEnvelope, platform: String) throws {
+        let event: SDKCaptureEnvelope.Event
+        if envelope.type == "network_request", let request = envelope.network_request {
+            event = request
+        } else if envelope.type == "network_response", let response = envelope.network_response {
+            event = response
+        } else {
+            return
+        }
+        var record: SDKCaptureRecord
+        if let existing = sdkRecords[event.id] {
+            record = existing
+        } else {
+            guard envelope.type == "network_request", event.url != nil, event.method != nil else { return }
+            guard entries.count < 10_000 else { throw NetworkCaptureError.message("已达到 10,000 条请求上限，请重新开始采集。") }
+            record = SDKCaptureRecord(id: entries.count, request: event, platform: platform)
+        }
+        if envelope.type == "network_request" {
+            record.request = event
+        } else {
+            record.response = event
+        }
+        let entry = try record.entry()
+        let previousSize = record.id < entries.count ? entries[record.id].json.count : 0
+        guard sdkBytes - previousSize + entry.json.count <= 64 * 1024 * 1024 else {
+            throw NetworkCaptureError.message("采集记录达到 64 MiB 上限，已停止接收；可导出后重新采集。")
+        }
+        sdkBytes += entry.json.count - previousSize
+        sdkRecords[event.id] = record
+        if record.id < entries.count {
+            entries[record.id] = entry
+        } else {
+            entries.append(entry)
+        }
+        if selectedID == nil {
+            selectedID = entry.id
+        }
+    }
+
+    // 断连或用户停止均保留请求，明确区分“未收到响应”和 HTTP 失败。
+    private func finishSDKRecords() {
+        for (key, var record) in sdkRecords where record.response == nil {
+            record.interrupted = true
+            if let entry = try? record.entry() {
+                entries[record.id] = entry
+            }
+            sdkRecords[key] = record
+        }
+    }
 
     var filteredEntries: [CapturedHTTPRequest] {
         entries.filter { search.isEmpty || $0.url.localizedCaseInsensitiveContains(search) || $0.method.localizedCaseInsensitiveContains(search) || $0.status.contains(search) }
@@ -178,10 +331,16 @@ final class NetworkCaptureModel: ObservableObject {
     // 解析工程和安装路径后才附加，开始录制不会构建、安装或重启目标 App。
     func start(container: ProjectContainer, scheme: String, configuration: String, destination: PhysicalDeviceDestination, installedBundleID: String? = nil) {
         guard !isBusy else { return }
+        if mode == .sdk {
+            startSDK(container: container, scheme: scheme, configuration: configuration, destination: .physical(destination), bundleID: installedBundleID)
+            return
+        }
         isBusy = true
         isStopping = false
         stopRequested = false
         entries = []
+        sdkRecords = [:]
+        sdkBytes = 0
         diagnosticDirectory = nil
         selectedID = nil
         targetDescription = "\(scheme) · \(destination.name)"
@@ -314,6 +473,12 @@ final class NetworkCaptureModel: ObservableObject {
         stopRequested = true
         guard !isStopping else { return }
         isStopping = true
+        if mode == .sdk {
+            sdkClient?.close()
+            task?.cancel()
+            message = "正在断开 SDK 连接…"
+            return
+        }
         message = "正在停止并保存录制，请稍候…"
         while let id = executionID {
             if await supervisor.interrupt(id) {
