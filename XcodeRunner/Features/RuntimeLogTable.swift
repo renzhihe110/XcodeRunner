@@ -11,7 +11,7 @@ struct RuntimeLogTable: NSViewRepresentable {
     let entries: [RuntimeLogEntry]
     @Binding var selectedIDs: Set<UInt64>
     let visibleColumns: Set<String>
-    // 外部持久化字号同时用于正文、元数据和行高测量。
+    // 外部持久化字号用于正文和行高测量，元数据默认跟随。
     let fontSize: CGFloat
     let wrapsMessages: Bool
     let followsLatest: Bool
@@ -20,6 +20,8 @@ struct RuntimeLogTable: NSViewRepresentable {
     let currentFindID: UInt64?
     let findNavigationRevision: Int
     let isCurrentSession: () -> Bool
+    // 历史页放大正文时限制时间和等级列的字号，为换行后的正文保留空间。
+    var maximumMetadataFontSize: CGFloat? = nil
     // 历史阅读器沿用默认 nil，仅工程页注入文件导出入口。
     var exportFile: ((String, RuntimeLogEntry) -> Void)? = nil
     var isExportingFile = false
@@ -70,6 +72,7 @@ struct RuntimeLogTable: NSViewRepresentable {
         var entryIDs: [UInt64] = []
         // 字号变化触发完整重排，避免复用旧字体或旧行高。
         private var fontSize: CGFloat = 12
+        private var metadataFontSize: CGFloat = 12
         // 外观变化时刷新已缓存的等级文字和行背景颜色。
         private var colorScheme: ColorScheme?
         private var singleLineHeight: CGFloat { let font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular); return max(24, ceil(font.ascender - font.descender + font.leading) + 8) }
@@ -121,7 +124,8 @@ struct RuntimeLogTable: NSViewRepresentable {
             colorScheme = value.colorScheme
             if appearanceChanged { table.backgroundColor = NSColor(RunnerPalette.content); scroll.backgroundColor = NSColor(RunnerPalette.content); table.headerView?.needsDisplay = true }
             // 按当前字号预留完整时间和等级文字宽度，保留用户主动加宽的列。
-            let metadataFont = NSFont.monospacedSystemFont(ofSize: value.fontSize, weight: .regular)
+            let metadataSize = min(value.fontSize, value.maximumMetadataFontSize ?? value.fontSize)
+            let metadataFont = NSFont.monospacedSystemFont(ofSize: metadataSize, weight: .regular)
             var metadataWidthChanged = false
             for (identifier, sample, padding) in [("time", "2000-12-31 23:59:59.999", CGFloat(40)), ("level", "UNKNOWN", CGFloat(20))] {
                 if let column = table.tableColumns.first(where: { $0.identifier.rawValue == identifier }) {
@@ -140,7 +144,8 @@ struct RuntimeLogTable: NSViewRepresentable {
             let findLayoutChanged = !value.wrapsMessages && currentFindID != value.currentFindID
             let navigateFind = findNavigationRevision != value.findNavigationRevision
             findText = value.findText; currentFindID = value.currentFindID; findNavigationRevision = value.findNavigationRevision
-            let layoutChanged = findLayoutChanged || fontSize != value.fontSize || columnsChanged || wrapsMessages != value.wrapsMessages || ((value.wrapsMessages || value.currentFindID != nil) && abs(width - messageWidth) > 0.5)
+            let messageWidthChanged = (value.wrapsMessages || value.currentFindID != nil) && abs(width - messageWidth) > 0.5
+            let layoutChanged = findLayoutChanged || fontSize != value.fontSize || metadataFontSize != metadataSize || columnsChanged || wrapsMessages != value.wrapsMessages || messageWidthChanged
             let appended = identifiers.count > entryIDs.count && identifiers.starts(with: entryIDs)
             let needsReload = identifiers != entryIDs || layoutChanged
             let resumeFollowing = value.followsLatest && !wasFollowing
@@ -151,7 +156,10 @@ struct RuntimeLogTable: NSViewRepresentable {
                 if layoutChanged { rowHeights.removeAll(keepingCapacity: true) } else if !appended { let valid = Set(identifiers); rowHeights = rowHeights.filter { valid.contains($0.key) } }
                 entries = value.entries; entryIDs = identifiers; wrapsMessages = value.wrapsMessages; messageWidth = width
                 // 测量字体与渲染字体同步更新，单行及自动换行都为大字号预留足够高度。
-                fontSize = value.fontSize; measurementCell.font = .monospacedSystemFont(ofSize: fontSize, weight: .regular); table.rowHeight = singleLineHeight
+                fontSize = value.fontSize
+                metadataFontSize = metadataSize
+                measurementCell.font = .monospacedSystemFont(ofSize: fontSize, weight: .regular)
+                table.rowHeight = singleLineHeight
                 // 纯追加只插入新行，选择与阅读位置仍按稳定 ID 保留。
                 if appendOnly { table.insertRows(at: IndexSet(integersIn: previousCount..<numberOfRows(in: table)), withAnimation: []) } else { table.reloadData() }
                 var restored = position
@@ -398,8 +406,7 @@ struct RuntimeLogTable: NSViewRepresentable {
             // 仅 Message 可换行，元数据保持单行并对齐日志顶部。
             cell.wrapsMessage = identifier.rawValue == "message" && wrapsMessages
             // 元数据保持原有文本样式，正文高亮由独立单元格处理。
-            // 元数据字号跟随正文，保留原有等宽与系统字体的区分。
-            cell.field.font = identifier.rawValue == "subsystem" || identifier.rawValue == "category" || identifier.rawValue == "process" ? NSFont.systemFont(ofSize: fontSize) : NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+            cell.field.font = identifier.rawValue == "subsystem" || identifier.rawValue == "category" || identifier.rawValue == "process" ? NSFont.systemFont(ofSize: metadataFontSize) : NSFont.monospacedSystemFont(ofSize: metadataFontSize, weight: .regular)
             cell.field.textColor = NSColor(identifier.rawValue == "level" ? entry.level.displayColor : RunnerPalette.text)
             cell.field.stringValue = text
             cell.toolTip = identifier.rawValue == "message" ? nil : text

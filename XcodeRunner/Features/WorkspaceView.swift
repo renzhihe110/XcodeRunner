@@ -22,19 +22,20 @@ struct RunnerMotionButtonStyle: ButtonStyle {
 // MARK: - Native window composition, matching the selected reference.
 struct WorkspaceView: View {
     @EnvironmentObject private var workspace: WorkspaceModel
+    @Environment(\.openWindow) private var openWindow
     // 每个窗口独立管理置顶与放大还原，菜单跟随当前聚焦窗口。
     @StateObject private var windowControls = RunnerWindowControls()
     // 拖入反馈覆盖整个工作区，空白页与已有工程共用打开入口。
     @State private var isDropTarget = false
     var body: some View {
         VStack(spacing: 0) {
-            ProjectTabBar()
+            ProjectTabBar(openLogHistory: { openWindow(id: LogHistoryView.windowID) })
             // 保存失败不打断运行，用独立提示保留排查入口。
             if let error = workspace.logHistoryError {
                 HStack {
                     Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(RunnerPalette.warning)
                     Spacer()
-                    Button("历史日志") { workspace.showsLogHistory = true }
+                    Button("历史日志") { openWindow(id: LogHistoryView.windowID) }
                     Button("关闭提示") { workspace.logHistoryError = nil }
                 }.padding(8)
             }
@@ -45,9 +46,6 @@ struct WorkspaceView: View {
                 EmptyWorkspaceView()
             }
         }.font(.system(size: 13)).foregroundStyle(RunnerPalette.text).background(RunnerPalette.window).background(WindowChrome(controls: windowControls)).environmentObject(windowControls).focusedSceneValue(\.runnerWindowControls, windowControls).ignoresSafeArea(.container, edges: .top).onAppear { windowControls.workspace = workspace }.dropDestination(for: URL.self) { urls, _ in workspace.openDroppedProjects(urls); return !urls.isEmpty } isTargeted: { isDropTarget = $0 }.overlay { if isDropTarget { RoundedRectangle(cornerRadius: 8).stroke(RunnerPalette.teal, lineWidth: 3).overlay { Label("松开以打开 Xcode 或 Gradle 工程", systemImage: "plus.square.on.square").padding(18).background(RunnerPalette.chrome, in: RoundedRectangle(cornerRadius: 10)) }.allowsHitTesting(false) } }.onDisappear { workspace.stopAll() }
-        .sheet(isPresented: $workspace.showsLogHistory) {
-            LogHistoryView(archive: workspace.logArchive)
-        }
     }
 }
 
@@ -212,6 +210,7 @@ private struct WindowChrome: NSViewRepresentable {
 private struct ProjectTabBar: View {
     @EnvironmentObject private var workspace: WorkspaceModel
     @EnvironmentObject private var windowControls: RunnerWindowControls
+    let openLogHistory: () -> Void
     // 跟踪横向滚动后的按钮区域，透明交互层只接收真正的标题栏空白处。
     @State private var buttonFrame = CGRect.zero
     // 同一命名空间只共享选中背景，工程内容仍按既有身份管理。
@@ -226,7 +225,12 @@ private struct ProjectTabBar: View {
             }.animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: workspace.selectedTabID).padding(.trailing, 14).onGeometryChange(for: CGRect.self) { $0.frame(in: .named("runner-titlebar")) } action: { buttonFrame = $0 }
         }.onChange(of: workspace.selectedTabID) { _, id in if let id { proxy.scrollTo(id) } }.onAppear { if let id = workspace.selectedTabID { proxy.scrollTo(id) } } }.padding(.leading, 110).frame(height: 55).background(RunnerPalette.tabs).coordinateSpace(name: "runner-titlebar").overlay { TitlebarInteraction(controls: windowControls, buttonFrame: buttonFrame) }.layoutPriority(1)
             // 历史入口保留图文的固有宽度，避免被高优先级项目滚动区压缩并挤偏图标。
-            Button { workspace.showsLogHistory = true } label: { Label("历史日志", systemImage: "clock.arrow.circlepath").labelStyle(.titleAndIcon).fixedSize().frame(height: 30) }.buttonStyle(RunnerMotionButtonStyle()).padding(.horizontal, 12).help("查看每次运行自动保存的构建和运行日志")
+            Button(action: openLogHistory) {
+                Label("历史日志", systemImage: "clock.arrow.circlepath").labelStyle(.titleAndIcon).fixedSize().frame(height: 30)
+            }
+            .buttonStyle(RunnerMotionButtonStyle())
+            .padding(.horizontal, 12)
+            .help("查看每次运行自动保存的构建和运行日志")
             RunnerCPUUsageView().padding(.leading, 12); RunnerThemePicker().padding(.horizontal, 14) }.frame(height: 55).background(RunnerPalette.tabs).overlay(alignment: .bottom) { RunnerPalette.border.frame(height: 1) }
     }
 }

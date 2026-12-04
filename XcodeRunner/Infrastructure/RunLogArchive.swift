@@ -328,11 +328,15 @@ final class RunLogArchive: @unchecked Sendable {
         queue.async { self.viewedID = id }
     }
 
+    func logFileURL(runID: UUID, kind: ArchivedLogKind) -> URL {
+        folder(runID).appendingPathComponent(kind.filename)
+    }
+
     // 固定本次读取的文件长度；全文扫描在独立任务执行，不占用实时日志写入队列。
     func page(runID: UUID, kind: ArchivedLogKind, offset: UInt64, query: String) async throws -> ArchivedLogPage {
         let snapshot = try await perform {
             self.flushPending()
-            let url = self.folder(runID).appendingPathComponent(kind.filename)
+            let url = self.logFileURL(runID: runID, kind: kind)
             try self.requireRegularFile(url)
             let handle = try FileHandle(forReadingFrom: url)
             defer { try? handle.close() }

@@ -6,6 +6,7 @@ struct XcodeRunnerApp: App {
     @NSApplicationDelegateAdaptor(AppTerminationDelegate.self) private var applicationDelegate
     @StateObject private var workspace = WorkspaceModel()
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openWindow) private var openWindow
     // 日志字号为全局阅读偏好，由 AppStorage 自动保存并在重启后恢复。
     @AppStorage("log-font-size-v1") private var logFontSize = 12.0
 
@@ -31,11 +32,18 @@ struct XcodeRunnerApp: App {
             CommandMenu("日志") { Button("放大日志字体") { logFontSize = min(32, logFontSize + 1) }.keyboardShortcut("+", modifiers: .command).disabled(logFontSize >= 32); Button("放大日志字体（等号键）") { logFontSize = min(32, logFontSize + 1) }.keyboardShortcut("=", modifiers: .command).disabled(logFontSize >= 32); Button("缩小日志字体") { logFontSize = max(8, logFontSize - 1) }.keyboardShortcut("-", modifiers: .command).disabled(logFontSize <= 8) }
             CommandGroup(after: .newItem) {
                 // 无工程时也能从菜单打开历史记录。
-                Button("历史日志…") { workspace.showsLogHistory = true }
+                Button("历史日志…") { openWindow(id: LogHistoryView.windowID) }
                 Button("打开工程…") { workspace.chooseAndOpenProject() }
                     .keyboardShortcut("o", modifiers: [.command])
             }
         }
+
+        Window("历史日志", id: LogHistoryView.windowID) {
+            LogHistoryView(archive: workspace.logArchive)
+                .preferredColorScheme(darkTheme ? .dark : .light)
+        }
+        .defaultSize(width: 1_180, height: 760)
+        .windowResizability(.contentMinSize)
     }
 }
 

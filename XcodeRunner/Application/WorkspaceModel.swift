@@ -310,7 +310,6 @@ final class WorkspaceModel: ObservableObject {
     let networkCapture = NetworkCaptureModel()
     // 历史窗口独立于实时 Tab，关闭或查看历史均不改变采集状态。
     let logArchive = RunLogArchive()
-    @Published var showsLogHistory = false
     @Published var logHistoryError: String?
     private let supervisor = CommandSupervisor()
     private let logFileExporter = RuntimeLogFileExporter()
