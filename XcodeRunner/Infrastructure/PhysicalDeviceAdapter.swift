@@ -62,7 +62,25 @@ private struct PhysicalDevicePropertiesDTO: Decodable {
     let device: PhysicalDeviceNameDTO?
 }
 // Xcode 26.5 将设备型号放在 properties.hardware.marketingName。
-private struct PhysicalHardwareDTO: Decodable { let platform: String?; let reality: String?; let marketingName: String?; let udid: String? }
+private struct PhysicalHardwareDTO: Decodable {
+    let marketingName: String?
+    let udid: String?
+
+    // Xcode 27.3 省略废弃字段时只返回新名称，旧版 Xcode 仍使用 platform 和 reality。
+    private let osPlatform: String?
+    private let fidelity: String?
+    private let legacyPlatform: String?
+    private let legacyReality: String?
+
+    var platform: String? { osPlatform ?? legacyPlatform }
+    var reality: String? { fidelity ?? legacyReality }
+
+    private enum CodingKeys: String, CodingKey {
+        case marketingName, udid, osPlatform, fidelity
+        case legacyPlatform = "platform"
+        case legacyReality = "reality"
+    }
+}
 private struct PhysicalConnectionDTO: Decodable { let state: String?; let transportType: String? }
 private struct PhysicalDeviceNameDTO: Decodable { let name: String? }
 // Xcode 26.5 将用户可见的真机名称放在 properties.state.name。
