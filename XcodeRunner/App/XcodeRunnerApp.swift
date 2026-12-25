@@ -55,12 +55,53 @@ private struct RunnerLogCommands: Commands {
 private struct RunnerWorkspaceActions: View {
     @ObservedObject var workspace: WorkspaceModel
     @ObservedObject var controls: RunnerWindowControls
-    var body: some View { Group { if let tab = workspace.selectedTab { RunnerTabLogActions(tab: tab, controls: controls) } else { Button("查找日志…") {}.keyboardShortcut("f", modifiers: .command).disabled(true); Button("过滤日志…") {}.keyboardShortcut("g", modifiers: .command).disabled(true) }; Divider(); Button("下一个工程 Tab") { controls.perform(.nextTab) }.keyboardShortcut("`", modifiers: .command).disabled(workspace.tabs.count < 2 || !controls.acceptsCommands) } }
+    var body: some View {
+        Group {
+            if let tab = workspace.selectedTab {
+                RunnerTabLogActions(tab: tab, workspace: workspace, controls: controls)
+            } else {
+                Button("查找日志…") {}.keyboardShortcut("f", modifiers: .command).disabled(true)
+                Button("过滤日志…") {}.keyboardShortcut("g", modifiers: .command).disabled(true)
+            }
+            Divider()
+            Button("下一个工程 Tab") { controls.perform(.nextTab) }
+                .keyboardShortcut("`", modifiers: .command)
+                .disabled(workspace.tabs.count < 2 || !controls.acceptsCommands)
+        }
+    }
 }
+
 private struct RunnerTabLogActions: View {
     @ObservedObject var tab: ProjectTabModel
+    let workspace: WorkspaceModel
     @ObservedObject var controls: RunnerWindowControls
-    var body: some View { Group { Button("查找日志…") { controls.perform(.find) }.keyboardShortcut("f", modifiers: .command); Button("过滤日志…") { controls.perform(.filter) }.keyboardShortcut("g", modifiers: .command); Button("过滤日志（兼容快捷键）") { controls.perform(.filter) }.keyboardShortcut("k", modifiers: .command); Divider(); Button("清除日志") { controls.perform(.clear) }.keyboardShortcut("d", modifiers: .command).disabled(tab.showBuildPane); Button(tab.followLogs ? "关闭自动跟随" : "开启自动跟随") { controls.perform(.pause) }.keyboardShortcut("p", modifiers: .command).disabled(tab.showBuildPane); Button("保存日志…") { controls.perform(.save) }.keyboardShortcut("s", modifiers: .command).disabled(tab.showBuildPane || tab.filteredRuntimeLogs.isEmpty) }.disabled(!controls.acceptsCommands) }
+
+    var body: some View {
+        RunnerVisibleLogActions(logTab: workspace.runtimeLogTab(for: tab), controls: controls, showsBuild: tab.showBuildPane)
+    }
+}
+
+private struct RunnerVisibleLogActions: View {
+    @ObservedObject var logTab: ProjectTabModel
+    @ObservedObject var controls: RunnerWindowControls
+    let showsBuild: Bool
+
+    var body: some View {
+        Group {
+            Button("查找日志…") { controls.perform(.find) }.keyboardShortcut("f", modifiers: .command)
+            Button("过滤日志…") { controls.perform(.filter) }.keyboardShortcut("g", modifiers: .command)
+            Button("过滤日志（兼容快捷键）") { controls.perform(.filter) }.keyboardShortcut("k", modifiers: .command)
+            Divider()
+            Button("清除日志") { controls.perform(.clear) }.keyboardShortcut("d", modifiers: .command).disabled(showsBuild)
+            Button(logTab.followLogs ? "关闭自动跟随" : "开启自动跟随") { controls.perform(.pause) }
+                .keyboardShortcut("p", modifiers: .command)
+                .disabled(showsBuild)
+            Button("保存日志…") { controls.perform(.save) }
+                .keyboardShortcut("s", modifiers: .command)
+                .disabled(showsBuild || logTab.filteredRuntimeLogs.isEmpty)
+        }
+        .disabled(!controls.acceptsCommands)
+    }
 }
 
 // Window 菜单对当前窗口提供可勾选的置顶开关，失去工作区窗口时禁用。

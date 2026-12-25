@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Carbon.HIToolbox
 // 读取 Runner 自身进程的 CPU 时间，不启动外部采样进程。
 import Darwin
 
@@ -55,7 +56,13 @@ struct RunnerFocusRequest { let id = UUID(); let tabID: ProjectID; let action: R
 
 // 窗口级状态不写入工作区；放大使用屏幕可用区域，保留菜单栏和 Dock 空间。
 @MainActor final class RunnerWindowControls: ObservableObject {
-    weak var window: NSWindow?
+    weak var window: NSWindow? {
+        didSet {
+            if window !== oldValue {
+                RunnerBackgroundClearShortcut.shared.windowDidChange(self)
+            }
+        }
+    }
     weak var workspace: WorkspaceModel?
     @Published var focusRequest: RunnerFocusRequest?
     // 菜单与本地快捷键共用窗口校验，弹出的保存面板不触发底层日志操作。
@@ -63,8 +70,20 @@ struct RunnerFocusRequest { let id = UUID(); let tabID: ProjectID; let action: R
     // 当前构建文本视图提供原生查找入口，弱引用避免延长视图生命周期。
     weak var buildOutputTextView: NSTextView?
 
-    func perform(_ action: RunnerLogAction) {
-        guard acceptsCommands, let workspace else { return }
+    var acceptsBackgroundClear: Bool {
+        guard let window, window.isVisible, !window.isMiniaturized, window.isOnActiveSpace,
+              window.occlusionState.contains(.visible), window.attachedSheet == nil, NSApp.modalWindow == nil,
+              let tab = workspace?.selectedTab else {
+            return false
+        }
+        return !tab.showBuildPane && !tab.showNetworkPane
+    }
+
+    func perform(_ action: RunnerLogAction, fromBackground: Bool = false) {
+        guard fromBackground ? (action == .clear && acceptsBackgroundClear) : acceptsCommands,
+              let workspace else {
+            return
+        }
         if action == .nextTab {
             workspace.selectNextTab()
             return
@@ -81,21 +100,23 @@ struct RunnerFocusRequest { let id = UUID(); let tabID: ProjectID; let action: R
         }
         if action == .find || action == .filter {
             tab.showBuildPane = false
+            let logTab = workspace.runtimeLogTab(for: tab)
             if action == .find {
-                tab.showsFindBar = true
+                logTab.showsFindBar = true
             }
-            focusRequest = RunnerFocusRequest(tabID: tab.id, action: action)
+            focusRequest = RunnerFocusRequest(tabID: logTab.id, action: action)
             return
         }
         guard !tab.showBuildPane && !tab.showNetworkPane else { return }
+        let logTab = workspace.runtimeLogTab(for: tab)
         switch action {
         case .clear:
-            workspace.clearRuntimeLogs(tab.id)
+            workspace.clearRuntimeLogs(logTab.id)
         case .pause:
-            tab.followLogs.toggle()
+            logTab.followLogs.toggle()
         case .save:
             if let window {
-                workspace.saveRuntimeLogs(tab.id, window: window)
+                workspace.saveRuntimeLogs(logTab.id, window: window)
             }
         default:
             break
@@ -106,6 +127,89 @@ struct RunnerFocusRequest { let id = UUID(); let tabID: ProjectID; let action: R
     private var restoreFrame: NSRect?
     // 以实际窗口尺寸判断放大状态，避免重启或手工调整窗口后内存记录与界面脱节。
     func toggleZoom() { guard let window, !window.styleMask.contains(.fullScreen), let screen = window.screen else { return }; let visible = screen.visibleFrame; let frame = window.frame; let isMaximized = abs(frame.minX - visible.minX) < 1 && abs(frame.minY - visible.minY) < 1 && abs(frame.width - visible.width) < 1 && abs(frame.height - visible.height) < 1; if isMaximized { let width = min(visible.width, max(1_040, min(1_487, visible.width * 0.8))); let height = min(visible.height, max(680, min(1_058, visible.height * 0.8))); let fallback = NSRect(x: visible.midX - width / 2, y: visible.midY - height / 2, width: width, height: height); let target = restoreFrame ?? fallback; restoreFrame = nil; window.setFrame(target, display: true, animate: true) } else { restoreFrame = frame; window.setFrame(visible, display: true, animate: true) } }
+}
+
+// 应用内多个工作区共用一个系统热键，按下时仍核对窗口与当前面板。
+@MainActor private final class RunnerBackgroundClearShortcut: NSObject {
+    static let shared = RunnerBackgroundClearShortcut()
+    private static let hotKeyID = EventHotKeyID(signature: 0x5852434C, id: 1) // XRCL
+    private let workspaces = NSHashTable<RunnerWindowControls>.weakObjects()
+    private var eventHandler: EventHandlerRef?
+    private var hotKey: EventHotKeyRef?
+
+    private override init() {
+        super.init()
+        var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
+            guard let event else {
+                return OSStatus(eventNotHandledErr)
+            }
+            var identifier = EventHotKeyID()
+            let status = GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &identifier)
+            guard status == noErr else {
+                return OSStatus(eventNotHandledErr)
+            }
+            return MainActor.assumeIsolated {
+                let shortcut = RunnerBackgroundClearShortcut.shared
+                let expectedID = RunnerBackgroundClearShortcut.hotKeyID
+                guard identifier.signature == expectedID.signature, identifier.id == expectedID.id, let target = shortcut.target else {
+                    return OSStatus(eventNotHandledErr)
+                }
+                target.perform(.clear, fromBackground: true)
+                return noErr
+            }
+        }, 1, &eventType, nil, &eventHandler)
+
+        let windowNotifications = [
+            NSWindow.didChangeOcclusionStateNotification, NSWindow.didMiniaturizeNotification, NSWindow.didDeminiaturizeNotification,
+            NSWindow.willCloseNotification, NSWindow.willBeginSheetNotification, NSWindow.didEndSheetNotification,
+            NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification
+        ]
+        for name in windowNotifications {
+            NotificationCenter.default.addObserver(self, selector: #selector(contextDidChange(_:)), name: name, object: nil)
+        }
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification] {
+            workspaceCenter.addObserver(self, selector: #selector(contextDidChange(_:)), name: name, object: nil)
+        }
+    }
+
+    private var target: RunnerWindowControls? {
+        // 热键随运行日志窗口的可见状态注册和释放。
+        guard !NSApp.isHidden else {
+            return nil
+        }
+        return workspaces.allObjects.first(where: \.acceptsBackgroundClear)
+    }
+
+    func windowDidChange(_ controls: RunnerWindowControls) {
+        if controls.window == nil {
+            workspaces.remove(controls)
+        } else {
+            workspaces.add(controls)
+        }
+        updateRegistration()
+    }
+
+    func updateRegistration() {
+        guard eventHandler != nil else {
+            return
+        }
+        if target != nil {
+            if hotKey == nil {
+                RegisterEventHotKey(UInt32(kVK_ANSI_D), UInt32(cmdKey), Self.hotKeyID, GetApplicationEventTarget(), 0, &hotKey)
+            }
+        } else if let hotKey {
+            UnregisterEventHotKey(hotKey)
+            self.hotKey = nil
+        }
+    }
+
+    @objc private nonisolated func contextDidChange(_ notification: Notification) {
+        Task { @MainActor in
+            updateRegistration()
+        }
+    }
 }
 
 // 将当前窗口状态提供给 Window 菜单，避免操作到其他窗口或弹出的面板。
@@ -128,6 +232,9 @@ private struct WindowChrome: NSViewRepresentable {
         // 在焦点控件之前处理工作区快捷键，包括系统窗口循环快捷键所用的反引号键。
         override func viewWillMove(toWindow newWindow: NSWindow?) {
             super.viewWillMove(toWindow: newWindow)
+            if newWindow !== window, let controls, controls.window === window {
+                controls.window = nil
+            }
             if let keyMonitor {
                 NSEvent.removeMonitor(keyMonitor)
                 self.keyMonitor = nil
@@ -1055,12 +1162,16 @@ private struct RuntimePane: View {
             Text(tab.logFileExportError ?? "未知错误")
         }
         .onAppear {
+            RunnerBackgroundClearShortcut.shared.updateRegistration()
             // 保留已有的其他列，在首次升级展示日志时补齐时间与等级。
             if !defaultColumnsMigrated {
                 let columns = visibleColumns.union(["time", "level"])
                 visibleColumnNames = RuntimeLogTable.columns.map(\.identifier).filter { columns.contains($0) }.joined(separator: ",")
                 defaultColumnsMigrated = true
             }
+        }
+        .onDisappear {
+            RunnerBackgroundClearShortcut.shared.updateRegistration()
         }
     }
 
@@ -1179,7 +1290,7 @@ private struct RuntimePane: View {
         menu.addItem(columnsItem)
         menu.addItem(.separator())
         let clearItem = RuntimeLogMenuItem("清空日志") { workspace.clearRuntimeLogs(tab.id) }
-        clearItem.toolTip = "清空当前工程的运行日志（⌘D）"
+        clearItem.toolTip = "清空当前会话的运行日志（⌘D）"
         menu.addItem(clearItem)
         menu.addItem(RuntimeLogMenuItem("重置筛选") { clearFilters() })
         let saveItem = RuntimeLogMenuItem("保存日志…（⌘S）") { windowControls.perform(.save) }
