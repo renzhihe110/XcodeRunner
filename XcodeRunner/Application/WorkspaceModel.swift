@@ -34,6 +34,7 @@ final class ProjectTabModel: ObservableObject, Identifiable {
     @Published var appProcessState: AppProcessState = .unknown
     @Published var consoleSourceState: LogSourceState = .disabled
     @Published var unifiedSourceState: LogSourceState = .disabled
+    @Published var selectedDeviceLogSessionID: UUID?
     @Published var statusMessage = "正在读取工程…"
     // 弹窗关闭后仍保留本轮错误，供会话详情追查。
     @Published var lastRunError: String?
@@ -112,6 +113,15 @@ final class ProjectTabModel: ObservableObject, Identifiable {
     var processMonitorTask: Task<Void, Never>?
     // MainActor 上传递当前真机启动错误，让进程等待及时结束。
     var physicalLaunchError: Error?
+    var physicalLogRoute: PhysicalRunLogRoute?
+    var physicalConsoleTask: Task<Void, Never>?
+    let deviceLogSource: DeviceLogSource?
+    var usesTailoLogSource: Bool {
+        if case .tailo? = physicalLogRoute?.source {
+            return true
+        }
+        return deviceLogSource == .tailo
+    }
     var lastSuccessfulInstall: LastSuccessfulInstall?
     // 从点击到旧任务停止结束保持互斥，避免连续 Restart 创建多个作业。
     @Published var isRestarting = false
@@ -136,9 +146,10 @@ final class ProjectTabModel: ObservableObject, Identifiable {
     private var cachedRuntimeLogs: [RuntimeLogEntry]?
     private var isApplyingRuntimeBatch = false
 
-    init(container: ProjectContainer, persisted: PersistedProjectTab? = nil) {
+    init(container: ProjectContainer, persisted: PersistedProjectTab? = nil, deviceLogSource: DeviceLogSource? = nil) {
         id = container.id
         self.container = container
+        self.deviceLogSource = deviceLogSource
         androidConfiguration = persisted?.androidConfiguration ?? AndroidRunConfiguration()
         androidLogPackageName = persisted?.androidLogPackageName ?? androidConfiguration.packageName
         if container.kind == .android {
@@ -294,7 +305,24 @@ final class WorkspaceModel: ObservableObject {
     }
 
     @Published var tabs: [ProjectTabModel] = []
-    @Published var selectedTabID: ProjectID? { willSet { if newValue != selectedTabID, let selectedTab { rememberFilter(selectedTab.searchText) } } }
+    @Published var selectedTabID: ProjectID? {
+        willSet {
+            if newValue != selectedTabID, let selectedTab {
+                rememberFilter(selectedTab.searchText)
+            }
+        }
+        didSet {
+            if selectedTabID != oldValue {
+                updateTailoMonitoring()
+            }
+        }
+    }
+    @Published private var deviceLogSessions: [DeviceLogSession] = []
+    private var tailoStreams: [TailoLogSessionID: TailoLogSession] = [:]
+    private var tailoDevice: PhysicalDeviceDestination?
+    private var tailoMonitorID = UUID()
+    private var tailoMonitorTask: Task<Void, Never>?
+    private var deviceLogShutdownCount = 0
     // 主过滤框历史全局共享；独立键不会改变原有工作区解码格式。
     @Published private(set) var filterHistory = Array((UserDefaults.standard.stringArray(forKey: "runtime-filter-history-v1") ?? []).prefix(5))
     @Published var destinations: [RunDestination] = []
@@ -344,6 +372,26 @@ final class WorkspaceModel: ObservableObject {
         return tabs.first { $0.id == selectedTabID }
     }
 
+    func runtimeLogSessions(for project: ProjectTabModel) -> [DeviceLogSession] {
+        deviceLogSessions.filter { session in
+            guard session.device.id == project.selectedDestinationID else {
+                return false
+            }
+            if case let .android(packageName)? = session.logTab.deviceLogSource {
+                return project.androidLogPackageName == packageName
+            }
+            return true
+        }
+    }
+
+    func runtimeLogTab(for project: ProjectTabModel) -> ProjectTabModel {
+        runtimeLogSessions(for: project).first { $0.id == project.selectedDeviceLogSessionID }?.logTab ?? project
+    }
+
+    private func runtimeLogTab(withID id: ProjectID) -> ProjectTabModel? {
+        tab(for: id) ?? deviceLogSessions.first(where: { $0.logTab.id == id })?.logTab
+    }
+
     var hasActiveJobs: Bool {
         isKillingGradle || networkCapture.isBusy || tabs.contains(where: \.isBusy)
     }
@@ -354,7 +402,7 @@ final class WorkspaceModel: ObservableObject {
 
     // 点击时固定日志原有来源；后台传输成功后由 Finder 打开目录并选中文件。
     func exportLogFile(_ path: String, entry: RuntimeLogEntry, tabID: ProjectID) {
-        guard let tab = tab(for: tabID), !tab.isExportingLogFile else {
+        guard let tab = runtimeLogTab(withID: tabID), !tab.isExportingLogFile else {
             return
         }
         guard let origin = entry.fileOrigin else {
@@ -596,7 +644,7 @@ final class WorkspaceModel: ObservableObject {
     func openDroppedProjects(_ urls: [URL]) { var invalid: [String] = []; for url in urls { guard url.isFileURL, Self.makeContainer(url: url) != nil else { invalid.append(url.lastPathComponent); continue }; addProject(url: url) }; if !invalid.isEmpty { let alert = NSAlert(); alert.messageText = "部分文件无法打开"; alert.informativeText = "只支持 Xcode 工程或包含 Gradle Wrapper 的 Android 工程目录：\n" + invalid.joined(separator: "\n"); alert.runModal() } }
     // 每次保存默认打开当前用户的下载目录；面板打开前截取正文快照，保存失败不更改日志。
     func saveRuntimeLogs(_ tabID: ProjectID, window: NSWindow) {
-        guard let tab = tab(for: tabID), !tab.showBuildPane, !tab.filteredRuntimeLogs.isEmpty, window.attachedSheet == nil else {
+        guard let tab = runtimeLogTab(withID: tabID), !tab.showBuildPane, !tab.filteredRuntimeLogs.isEmpty, window.attachedSheet == nil else {
             return
         }
         let text = tab.filteredRuntimeLogs.map(\.message).joined(separator: "\n")
@@ -606,7 +654,7 @@ final class WorkspaceModel: ObservableObject {
         panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
         panel.title = "保存过滤后的日志"
         panel.allowedContentTypes = [UTType(filenameExtension: "log") ?? .plainText]
-        panel.nameFieldStringValue = "\(tab.container.displayName)-\(formatter.string(from: Date())).log"
+        panel.nameFieldStringValue = "\(tab.deviceLogSource?.fileName ?? tab.container.displayName)-\(formatter.string(from: Date())).log"
         panel.beginSheetModal(for: window) { response in
             guard response == .OK, let url = panel.url else {
                 return
@@ -822,8 +870,12 @@ final class WorkspaceModel: ObservableObject {
 
     func setDestination(_ destinationID: String, for tabID: ProjectID) {
         guard let tab = tab(for: tabID), !tab.isBusy, !tab.isRefreshingSession else { return }
+        if tab.selectedDestinationID != destinationID {
+            tab.selectedDeviceLogSessionID = nil
+        }
         tab.selectedDestinationID = destinationID
         tab.lastSuccessfulInstall = nil
+        updateTailoMonitoring()
         persistWorkspace()
     }
 
@@ -890,6 +942,7 @@ final class WorkspaceModel: ObservableObject {
                 selectionChanged = true
             }
         }
+        updateTailoMonitoring()
         if selectionChanged { persistWorkspace() }
     }
 
@@ -1045,6 +1098,11 @@ final class WorkspaceModel: ObservableObject {
     }
 
     func stopAllAndWait() async {
+        deviceLogShutdownCount += 1
+        defer { deviceLogShutdownCount -= 1 }
+        let tailoTask = tailoMonitorTask
+        changeTailoDevice(to: nil)
+        await tailoTask?.value
         // 正常退出等待清理、同步、Kill 和输出消费者结束，避免遗留管道或临时脚本。
         gradleKillTask?.cancel()
         await gradleKillTask?.value
@@ -1072,12 +1130,24 @@ final class WorkspaceModel: ObservableObject {
         for task in crashChecks {
             await task.value
         }
+        for session in deviceLogSessions where session.logTab.deviceLogSource == .tailo {
+            logArchive.finish(session.id, status: "设备日志已结束")
+        }
+        tailoStreams.removeAll()
+        deviceLogSessions.removeAll()
+        for tab in tabs {
+            tab.selectedDeviceLogSessionID = nil
+        }
         await logArchive.drain()
     }
 
     func clearRuntimeLogs(_ tabID: ProjectID) {
-        guard let tab = tab(for: tabID) else { return }
+        guard let tab = runtimeLogTab(withID: tabID) else {
+            return
+        }
         // 清空同时丢弃尚未发布的旧记录，避免延迟批次把它们重新带回表格。
+        tab.physicalLogRoute?.standby = PhysicalLogBuffer()
+        tab.physicalLogRoute?.clearedAt = Date()
         tab.discardPendingRuntimeLogs()
         tab.runtimeLogs.removeAll(keepingCapacity: true)
         tab.resetRuntimeSelection()
@@ -1240,7 +1310,7 @@ final class WorkspaceModel: ObservableObject {
             try Task.checkCancellation()
             appendBuildLines(["\(operation.title) · \(tab.container.url.path)"], stream: .stdout, tab: tab, runID: runID)
             appendBuildLines(["执行：" + ([spec.executableURL.path] + spec.arguments).joined(separator: " ")], stream: .stdout, tab: tab, runID: runID)
-            let result = try await streamCommandLines(spec) { [weak self] lines, stream in
+            let result = try await streamCommandLines(spec) { [weak self] lines, stream, _ in
                 self?.appendBuildLines(lines, stream: stream, tab: tab, runID: runID)
             }
             try Task.checkCancellation()
@@ -1292,14 +1362,14 @@ final class WorkspaceModel: ObservableObject {
         try ensureCurrent(tabID: tabID, job: job)
         register(spec.id, tabID: tabID)
         defer { unregister(spec.id, tabID: tabID) }
-        return try await streamCommandLines(spec) { [weak self] lines, stream in
+        return try await streamCommandLines(spec) { [weak self] lines, stream, _ in
             let selected = runtimeUID.map { uid in lines.compactMap { AndroidAdapter.logLine($0, matchingUID: uid) } } ?? lines
             self?.appendAndroidLines(selected, stream: stream, runtime: runtime, tabID: tabID, job: job)
         }
     }
 
     // 构建、维护和 logcat 共用有序解码，取消时仍等待尾部日志排空。
-    private func streamCommandLines(_ spec: CommandSpec, onLines: @escaping @MainActor ([String], CommandStream) -> Void) async throws -> CommandResult {
+    private func streamCommandLines(_ spec: CommandSpec, onLines: @escaping @MainActor ([String], CommandStream, Date) -> Void) async throws -> CommandResult {
         let (stream, continuation) = AsyncStream<CommandChunk>.makeStream()
         let consumer = Task { @MainActor in
             let stdout = UTF8LineFramer()
@@ -1307,11 +1377,11 @@ final class WorkspaceModel: ObservableObject {
             for await chunk in stream {
                 let framer = chunk.stream == .stdout ? stdout : stderr
                 let lines = await framer.append(chunk.data)
-                onLines(lines, chunk.stream)
+                onLines(lines, chunk.stream, chunk.receivedAt)
             }
             for (framer, source) in [(stdout, CommandStream.stdout), (stderr, CommandStream.stderr)] {
                 if let tail = await framer.finish() {
-                    onLines([tail], source)
+                    onLines([tail], source, Date())
                 }
             }
         }
@@ -1500,6 +1570,7 @@ final class WorkspaceModel: ObservableObject {
         tab.processMonitorTask = nil
         // 先取消旧会话的发布任务，再允许新的日志 ID 从 1 开始。
         tab.discardPendingRuntimeLogs()
+        tab.selectedDeviceLogSessionID = nil
         tab.generation += 1
         tab.runStartedAt = Date()
         tab.runEndedAt = nil
@@ -1858,17 +1929,24 @@ final class WorkspaceModel: ObservableObject {
         tab(for: tabID)?.unifiedSourceState = .disabled
         let consoleSpec = await physicalDevice.launchConsoleSpec(bundleIdentifier: application.bundleIdentifier, destination: destination, jsonURL: launchJSONURL, executionID: consoleExecutionID, waitForDebugger: job.autoAttachDebugger)
         try ensureCurrent(tabID: tabID, job: job)
+        guard let tab = tab(for: tabID) else {
+            throw WorkspaceRunnerError.staleJob
+        }
+        let route = PhysicalRunLogRoute(bundleID: application.bundleIdentifier)
+        tab.physicalLogRoute = route
+        updateTailoMonitoring()
         let executableName = URL(fileURLWithPath: application.installedExecutablePath).lastPathComponent
-        tab(for: tabID)?.activeJob?.iosCrashLaunch = IOSCrashLaunch(destination: job.destination, bundleIdentifier: application.bundleIdentifier, executableName: executableName, startedAt: Date(), installedExecutablePath: application.installedExecutablePath)
-        Task { [weak self] in
-            guard let self else { return }
+        tab.activeJob?.iosCrashLaunch = IOSCrashLaunch(destination: job.destination, bundleIdentifier: application.bundleIdentifier, executableName: executableName, startedAt: Date(), installedExecutablePath: application.installedExecutablePath)
+        tab.physicalConsoleTask = Task { [weak self, weak tab] in
+            guard let self, let tab else {
+                return
+            }
             var consoleErrorMessage: String?
             // Console 结束时同时记录启动失败，不能仅走 running 阶段的退出对账。
             var launchError: Error?
             do {
-                let result = try await self.supervisor.run(consoleSpec) { [weak self] chunk in
-                    let framer = chunk.stream == .stdout ? consoleStdoutFramer : consoleStderrFramer
-                    Task { let lines = await framer.append(chunk.data); await self?.appendConsoleLines(lines, tabID: tabID, job: job) }
+                let result = try await self.streamCommandLines(consoleSpec) { [weak self] lines, _, receivedAt in
+                    self?.appendPhysicalConsole(lines, receivedAt: receivedAt, tabID: tabID, job: job)
                 }
                 if let tail = await consoleStdoutFramer.finish() { self.appendConsoleLines([tail], tabID: tabID, job: job) }
                 if let tail = await consoleStderrFramer.finish() { self.appendConsoleLines([tail], tabID: tabID, job: job) }
@@ -1880,7 +1958,17 @@ final class WorkspaceModel: ObservableObject {
                 launchError = error
             }
             // 用户停止、新作业和已运行的 Console 退出均不回写启动错误；锁屏拒绝明确表示没有启动。
-            if let launchError, let tab = self.tab(for: tabID), tab.activeJob?.id == job.id, tab.activeJob?.generation == job.generation, tab.runPhase == .launching { tab.physicalLaunchError = launchError; if let physicalError = launchError as? PhysicalDeviceAdapterError, case .deviceLocked = physicalError { tab.appProcessState = .notRunning } }
+            guard tab.physicalLogRoute === route, tab.activeJob?.id == job.id else {
+                return
+            }
+            route.consoleAvailable = false
+            tab.physicalConsoleTask = nil
+            if let launchError, tab.runPhase == .launching {
+                tab.physicalLaunchError = launchError
+                if let physicalError = launchError as? PhysicalDeviceAdapterError, case .deviceLocked = physicalError {
+                    tab.appProcessState = .notRunning
+                }
+            }
             self.flushRuntimeLogs(tabID: tabID, job: job)
             self.unregister(consoleExecutionID, tabID: tabID)
             await self.reconcilePhysicalConsoleExit(tabID: tabID, job: job, message: consoleErrorMessage)
@@ -1893,7 +1981,7 @@ final class WorkspaceModel: ObservableObject {
             try Task.checkCancellation()
             try ensureCurrent(tabID: tabID, job: job)
             // 启动命令失败后优先报告原因，不再等到 30 秒身份超时。
-            if let error = tab(for: tabID)?.physicalLaunchError { throw error }
+            if let error = tab.physicalLaunchError { throw error }
             do {
                 process = try await physicalDevice.processIdentity(application: application, destination: destination)
                 break
@@ -1903,22 +1991,29 @@ final class WorkspaceModel: ObservableObject {
         }
         try ensureCurrent(tabID: tabID, job: job)
         // 进程查询挂起期间也可能收到失败回调，在建立所有权或报超时前再次核对。
-        if let error = tab(for: tabID)?.physicalLaunchError { throw error }
+        if let error = tab.physicalLaunchError { throw error }
         guard let process else { throw PhysicalDeviceAdapterError.processIdentityUnavailable }
         let ownership = PhysicalAppOwnership(deviceID: destination.id, bundleIdentifier: application.bundleIdentifier, installedAppURLPrefix: application.installedURLPrefix, installedExecutablePath: application.installedExecutablePath, process: process, launchGeneration: job.generation)
-        tab(for: tabID)?.activeJob?.processIdentifier = process.processIdentifier
-        tab(for: tabID)?.activeJob?.physicalOwnership = ownership
+        tab.activeJob?.processIdentifier = process.processIdentifier
+        tab.activeJob?.physicalOwnership = ownership
+        routePendingTailoLogs()
         if job.autoAttachDebugger {
             try await attachDebugger(tabID: tabID, job: job, processIdentifier: process.processIdentifier, localExecutable: localExecutable)
         }
-        tab(for: tabID)?.appProcessState = .running
-        tab(for: tabID)?.consoleSourceState = .streaming
+        tab.appProcessState = .running
         setPhase(.running, message: "运行中 · \(destination.name)", tabID: tabID, job: job)
+        if route.tailoDisconnectedAt != nil {
+            waitForTailoReconnect(tab, route: route)
+        } else if route.source == .waiting && tailoDevice?.id != destination.id {
+            selectPhysicalConsole(tab, route: route)
+        } else {
+            waitForInitialTailo(tab, route: route)
+        }
         let processMonitorTask = Task { [weak self] in
             guard let self else { return }
             await self.monitorPhysicalProcess(tabID: tabID, job: job, ownership: ownership)
         }
-        tab(for: tabID)?.processMonitorTask = processMonitorTask
+        tab.processMonitorTask = processMonitorTask
     }
 
     private func attachDebugger(tabID: ProjectID, job: ActiveJob, processIdentifier: Int32, localExecutable: URL? = nil) async throws {
@@ -2016,6 +2111,7 @@ final class WorkspaceModel: ObservableObject {
         if job.destination.android != nil {
             await stoppingTask?.value
         }
+        await tab.physicalConsoleTask?.value
         if !stopApplication, let key = tab.leaseKey, let owner = tab.leaseOwner {
             await registry.release(key: key, owner: owner)
         }
@@ -2028,6 +2124,7 @@ final class WorkspaceModel: ObservableObject {
         tab.leaseKey = nil
         tab.leaseOwner = nil
         // 停止完成前提交本轮余下日志，再撤销作业身份以拒绝旧回调。
+        finishPhysicalLogRoute(tab)
         flushRuntimeLogs(tab)
         tab.activeJob = nil
         tab.appProcessState = !stopApplication || job.androidLogsOnly ? .unknown : (stopError == nil ? .notRunning : .stateUnknown)
@@ -2057,6 +2154,7 @@ final class WorkspaceModel: ObservableObject {
         let physicalStopError = job.destination.physical == nil && job.destination.android == nil ? nil : await stopOwnedApplication(tab: tab, job: job)
         let executionIDs = tab.activeExecutionIDs
         await supervisor.cancelAll(executionIDs)
+        await tab.physicalConsoleTask?.value
         let simulatorStopError = job.destination.simulator == nil ? nil : await stopOwnedApplication(tab: tab, job: job)
         let stopError = physicalStopError ?? simulatorStopError
         appendLiveBacktrace(tab: tab, job: job)
@@ -2065,6 +2163,7 @@ final class WorkspaceModel: ObservableObject {
         tab.temporaryDirectory = nil
         tab.leaseKey = nil
         tab.leaseOwner = nil
+        finishPhysicalLogRoute(tab)
         flushRuntimeLogs(tab)
         tab.activeJob = nil
         tab.runPhase = .finished
@@ -2209,6 +2308,7 @@ final class WorkspaceModel: ObservableObject {
         let executionIDs = tab.activeExecutionIDs
         await supervisor.cancelAll(executionIDs)
         await endingTask?.value
+        await tab.physicalConsoleTask?.value
         if let key = tab.leaseKey, let owner = tab.leaseOwner, await registry.owns(key: key, owner: owner) { await registry.release(key: key, owner: owner) }
         let hasLiveBacktrace = appendLiveBacktrace(tab: tab, job: job)
         if let directory = tab.temporaryDirectory { try? await temporaryDirectories.cleanup(directory, for: job.id) }
@@ -2216,6 +2316,7 @@ final class WorkspaceModel: ObservableObject {
         tab.temporaryDirectory = nil
         tab.leaseKey = nil
         tab.leaseOwner = nil
+        finishPhysicalLogRoute(tab)
         flushRuntimeLogs(tab)
         tab.activeJob = nil
         tab.appProcessState = state
@@ -2314,6 +2415,7 @@ final class WorkspaceModel: ObservableObject {
             if current.selectedDestinationID.isEmpty {
                 current.selectedDestinationID = defaultDestination(for: current)?.id ?? ""
             }
+            updateTailoMonitoring()
             current.loadState = .ready
             current.statusMessage = "就绪"
             persistWorkspace()
@@ -2387,7 +2489,7 @@ final class WorkspaceModel: ObservableObject {
         }
     }
 
-    private func appendRuntimeEntry(_ entry: RuntimeLogEntry, to tab: ProjectTabModel) {
+    private func appendRuntimeEntry(_ entry: RuntimeLogEntry, to tab: ProjectTabModel, archiveID: UUID? = nil) {
         // 来源只在采集入口补齐，后续刷新、过滤和设备选择都不改变已有日志归属。
         var origin = entry.fileOrigin
         if origin == nil, let job = tab.activeJob, let bundle = job.bundleIdentifier, !bundle.isEmpty {
@@ -2395,8 +2497,8 @@ final class WorkspaceModel: ObservableObject {
         }
         let boundedEntry = RuntimeLogEntry(id: entry.id, timestamp: entry.timestamp, level: entry.level, source: entry.source, subsystem: Self.boundedText(entry.subsystem, maximumBytes: 8 * 1_024), category: Self.boundedText(entry.category, maximumBytes: 8 * 1_024), process: Self.boundedText(entry.process, maximumBytes: 8 * 1_024), thread: Self.boundedText(entry.thread, maximumBytes: 8 * 1_024), message: Self.boundedText(entry.message, maximumBytes: 64 * 1_024), packageName: entry.packageName.map { Self.boundedText($0, maximumBytes: 8 * 1_024) }, fileOrigin: origin)
         // 保存采集入口的记录，不等待 UI 发布，确保清空待发布队列也不丢磁盘日志。
-        if let job = tab.activeJob {
-            logArchive.appendRuntime(boundedEntry, runID: job.id.rawValue)
+        if let runID = archiveID ?? tab.activeJob?.id.rawValue {
+            logArchive.appendRuntime(boundedEntry, runID: runID)
         }
         tab.pendingRuntimeLogs.append(boundedEntry)
         tab.pendingRuntimePayloadBytes += Self.runtimePayloadSize(boundedEntry)
@@ -2422,12 +2524,14 @@ final class WorkspaceModel: ObservableObject {
         tab.pendingRuntimeLogs = []
         tab.pendingRuntimePayloadBytes = 0
         let total = tab.runtimeLogs.count + entries.count
+        let entryLimit = tab.deviceLogSource == nil ? 300_000 : 50_000
+        let byteLimit = (tab.deviceLogSource == nil ? 512 : 32) * 1_024 * 1_024
         var removedIDs = Set<UInt64>()
-        if total > 300_000 || bytes > 512 * 1_024 * 1_024 {
+        if total > entryLimit || bytes > byteLimit {
             let candidates = tab.runtimeLogs + entries
-            let batchTarget = min(total, max(1_000, total - 300_000))
+            let batchTarget = min(total, max(1_000, total - entryLimit))
             for entry in candidates {
-                if removedIDs.count >= batchTarget && bytes <= 512 * 1_024 * 1_024 {
+                if removedIDs.count >= batchTarget && bytes <= byteLimit {
                     break
                 }
                 removedIDs.insert(entry.id)
@@ -2500,12 +2604,16 @@ final class WorkspaceModel: ObservableObject {
 
     private func reconcilePhysicalConsoleExit(tabID: ProjectID, job: ActiveJob, message: String?) async {
         guard let tab = tab(for: tabID), tab.activeJob?.id == job.id, tab.activeJob?.generation == job.generation, tab.runPhase == .running, let ownership = tab.activeJob?.physicalOwnership else { return }
-        tab.consoleSourceState = .degraded
+        if !tab.usesTailoLogSource || tab.physicalLogRoute?.tailoDisconnectedAt != nil {
+            tab.consoleSourceState = .degraded
+        }
         for attempt in 0..<2 {
             do {
                 switch try await physicalDevice.ownershipState(ownership) {
                 case .owned:
-                    if let message, !message.isEmpty { tab.statusMessage = "运行中 · 控制台日志连接异常" }
+                    if !tab.usesTailoLogSource, let message, !message.isEmpty {
+                        tab.statusMessage = "运行中 · 控制台日志连接异常"
+                    }
                     return
                 case .lost:
                     await finishObservedProcess(tabID: tabID, job: job, expectedProcessIdentifier: ownership.process.processIdentifier, state: .stateUnknown, message: "进程身份已变化，已跳过停止")
@@ -2608,6 +2716,362 @@ final class WorkspaceModel: ObservableObject {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: resolved.path, isDirectory: &isDirectory), isDirectory.boolValue else { return nil }
         return ProjectContainer(id: ProjectID(rawValue: resolved.path), url: resolved, kind: kind)
+    }
+}
+
+// MARK: - Device sessions and physical Run log source
+
+private extension WorkspaceModel {
+    func updateTailoMonitoring() {
+        #if DEBUG
+        guard !ProcessInfo.processInfo.arguments.contains("--design-preview") else {
+            return
+        }
+        #endif
+        guard deviceLogShutdownCount == 0 else {
+            return
+        }
+        guard let project = selectedTab, project.container.kind != .android else {
+            changeTailoDevice(to: nil)
+            return
+        }
+        if let destination = destinations.first(where: { $0.id == project.selectedDestinationID })?.physical {
+            changeTailoDevice(to: destination)
+        } else if tailoDevice?.id != project.selectedDestinationID {
+            // 列表因 USB 暂时断开而变空时，保留已选真机的重连任务。
+            changeTailoDevice(to: nil)
+        }
+    }
+
+    func changeTailoDevice(to device: PhysicalDeviceDestination?) {
+        guard tailoDevice?.id != device?.id else {
+            return
+        }
+        let previous = tailoMonitorTask
+        previous?.cancel()
+        tailoMonitorTask = nil
+        let monitorID = UUID()
+        tailoMonitorID = monitorID
+        if let oldDevice = tailoDevice {
+            for stream in tailoStreams.values where stream.device.id == oldDevice.id {
+                tailoDisconnected(stream.id)
+            }
+        }
+        tailoDevice = device
+        guard let device else {
+            return
+        }
+        tailoMonitorTask = Task { [weak self] in
+            await previous?.value
+            guard !Task.isCancelled, let self else {
+                return
+            }
+            await self.monitorTailo(device, monitorID: monitorID)
+        }
+    }
+
+    func monitorTailo(_ device: PhysicalDeviceDestination, monitorID: UUID) async {
+        while !Task.isCancelled && tailoMonitorID == monitorID {
+            if let serial = try? await physicalDevice.instrumentsDeviceIdentifier(device) {
+                await withTaskGroup(of: Void.self) { group in
+                    for port in 49_200...49_204 {
+                        group.addTask { [weak self] in
+                            await self?.pollTailoPort(UInt16(port), serial: serial, device: device, monitorID: monitorID)
+                        }
+                    }
+                }
+                return
+            }
+            try? await Task.sleep(for: .seconds(2))
+        }
+    }
+
+    func pollTailoPort(_ port: UInt16, serial: String, device: PhysicalDeviceDestination, monitorID: UUID) async {
+        while !Task.isCancelled && tailoMonitorID == monitorID {
+            let client = SDKCaptureClient()
+            var sessionID: TailoLogSessionID?
+            do {
+                try await withTaskCancellationHandler {
+                    try await client.receiveTailo(serial: serial, port: port) { hello, log in
+                        guard !Task.isCancelled, self.tailoMonitorID == monitorID else {
+                            return
+                        }
+                        let receivedID = TailoLogSessionID(deviceID: device.id, session: log.session)
+                        if let sessionID, sessionID != receivedID {
+                            self.tailoDisconnected(sessionID)
+                        }
+                        sessionID = receivedID
+                        self.receiveTailo(log, id: receivedID, device: device, hello: hello)
+                    }
+                } onCancel: {
+                    Task { @MainActor in client.close() }
+                }
+            } catch {
+                // 待启动的 App 没有监听端口，沿用当前设备继续探测。
+            }
+            if let sessionID, tailoMonitorID == monitorID {
+                tailoDisconnected(sessionID)
+            }
+            try? await Task.sleep(for: sessionID == nil ? .seconds(2) : .milliseconds(500))
+        }
+    }
+
+    func receiveTailo(_ log: TailoConsoleEnvelope.Log, id: TailoLogSessionID, device: PhysicalDeviceDestination, hello: TailoConsoleEnvelope.Hello) {
+        let receivedAt = Date()
+        let stream = tailoStreams[id] ?? TailoLogSession(id: id, device: device, hello: hello)
+        tailoStreams[id] = stream
+        stream.connected = true
+        var lines: [PhysicalLogLine] = []
+        for line in log.lines where line.seq > stream.lastSequence {
+            let missing = line.seq - stream.lastSequence - 1
+            if missing > 0 {
+                lines.append(PhysicalLogLine(receivedAt: receivedAt, text: "[Tailo] 缓冲中缺少 \(missing) 条日志"))
+            }
+            stream.lastSequence = line.seq
+            if !line.text.isEmpty {
+                lines.append(PhysicalLogLine(receivedAt: receivedAt, text: line.text))
+            }
+        }
+        routeTailo(lines, stream: stream)
+        trimTailoHistory()
+    }
+
+    func routeTailo(_ lines: [PhysicalLogLine], stream: TailoLogSession) {
+        if stream.logTab == nil, let bundle = stream.hello.bundle, let pid = stream.hello.pid, pid > 0,
+           let project = tabs.first(where: { tab in
+               tab.activeJob?.destination.physical?.id == stream.device.id && tab.physicalLogRoute?.bundleID == bundle
+                   && (tab.activeJob?.processIdentifier == nil || tab.activeJob?.processIdentifier == pid)
+           }), let route = project.physicalLogRoute {
+            if project.activeJob?.processIdentifier == nil {
+                stream.pending.append(lines)
+                return
+            }
+            switch route.source {
+            case .waiting where project.runPhase != .stopping:
+                guard !stream.pending.lines.isEmpty || !lines.isEmpty else {
+                    return
+                }
+                route.source = .tailo(stream.id)
+                route.deadline?.cancel()
+                route.deadline = nil
+                route.standby = PhysicalLogBuffer()
+                project.consoleSourceState = stream.connected ? .streaming : .connecting
+                appendPhysicalLogLines(stream.pending.take() + lines, to: project, source: .tailo)
+                if !stream.connected {
+                    waitForTailoReconnect(project, route: route)
+                }
+                return
+            case .tailo(let id) where id == stream.id:
+                if stream.connected, route.tailoDisconnectedAt != nil {
+                    route.deadline?.cancel()
+                    route.deadline = nil
+                    route.tailoDisconnectedAt = nil
+                    route.standby = PhysicalLogBuffer()
+                    project.consoleSourceState = .streaming
+                }
+                appendPhysicalLogLines(lines, to: project, source: .tailo)
+                return
+            case .console, .waiting:
+                // 已确认属于这一轮的备用流不再产生第二份运行日志。
+                stream.pending = PhysicalLogBuffer()
+                return
+            default:
+                break
+            }
+        }
+        let recorded = stream.pending.take() + lines
+        if let tab = stream.logTab {
+            tab.consoleSourceState = stream.connected ? .streaming : .connecting
+            appendPhysicalLogLines(recorded, to: tab, source: .tailo, archiveID: stream.archiveID)
+        } else if !recorded.isEmpty {
+            let tab = openTailoLogSession(stream)
+            appendPhysicalLogLines(recorded, to: tab, source: .tailo, archiveID: stream.archiveID)
+        }
+    }
+
+    func openTailoLogSession(_ session: TailoLogSession) -> ProjectTabModel {
+        let opened = openDeviceLogSession(id: session.archiveID, device: .physical(session.device), title: session.title, source: .tailo, startedAt: session.startedAt)
+        opened.logTab.consoleSourceState = session.connected ? .streaming : .connecting
+        session.logTab = opened.logTab
+        return opened.logTab
+    }
+
+    func openDeviceLogSession(id: UUID, device: RunDestination, title: String, source: DeviceLogSource, startedAt: Date) -> DeviceLogSession {
+        let modelID = ProjectID(rawValue: "device-log:\(id.uuidString)")
+        let archiveDirectory = logArchive.directory.appendingPathComponent(id.uuidString, isDirectory: true)
+        // 独立会话复用运行日志模型及表格，工程列表只包含真实工程。
+        let model = ProjectTabModel(container: ProjectContainer(id: modelID, url: archiveDirectory, kind: device.android == nil ? .project : .android), deviceLogSource: source)
+        if case let .android(packageName) = source {
+            model.androidLogPackageName = packageName
+        }
+        model.customTitle = title
+        model.runStartedAt = startedAt
+        model.selectedDestinationID = device.id
+        model.consoleSourceState = .streaming
+        model.statusMessage = "\(device.name) · \(source.title)"
+        let archive = ArchivedRun(id: id, projectName: title, projectPath: "", scheme: "", configuration: device.android == nil ? "" : "Android", deviceName: device.name, operation: source.title, startedAt: startedAt, ownerPID: ProcessInfo.processInfo.processIdentifier, status: "设备日志")
+        logArchive.begin(archive) { [weak self, weak model] message in
+            Task { @MainActor in
+                self?.logHistoryError = message
+                model?.logArchiveError = message
+            }
+        }
+        let session = DeviceLogSession(id: id, device: device, startedAt: startedAt, logTab: model)
+        deviceLogSessions.insert(session, at: 0)
+        if let project = selectedTab, runtimeLogSessions(for: project).contains(where: { $0.id == id }) {
+            // 外部启动的 App 收到首批 Tailo 日志时，直接显示新会话。
+            if source == .tailo {
+                project.selectedDeviceLogSessionID = session.id
+                project.showBuildPane = false
+            } else if !project.showBuildPane, !project.showNetworkPane,
+                      (project.generation == 0 && project.activeJob == nil) || (project.selectedDeviceLogSessionID != nil && runtimeLogTab(for: project).followLogs) {
+                project.selectedDeviceLogSessionID = session.id
+            }
+        }
+        return session
+    }
+
+    func removeDeviceLogSession(_ id: UUID) {
+        deviceLogSessions.removeAll { $0.id == id }
+        for tab in tabs where tab.selectedDeviceLogSessionID == id {
+            tab.selectedDeviceLogSessionID = nil
+        }
+    }
+
+    func routePendingTailoLogs() {
+        for stream in Array(tailoStreams.values) where !stream.pending.lines.isEmpty {
+            let lines = stream.pending.take()
+            routeTailo(lines, stream: stream)
+        }
+    }
+
+    func tailoDisconnected(_ id: TailoLogSessionID) {
+        guard let stream = tailoStreams[id], stream.connected else {
+            return
+        }
+        stream.connected = false
+        stream.logTab?.consoleSourceState = .connecting
+        for project in tabs {
+            if let route = project.physicalLogRoute, route.source == .tailo(id), project.runPhase != .stopping {
+                waitForTailoReconnect(project, route: route)
+            }
+        }
+    }
+
+    func trimTailoHistory() {
+        guard tailoStreams.count > 12 else {
+            return
+        }
+        let removable = tailoStreams.values.filter { stream in
+            !stream.connected && stream.pending.lines.isEmpty && selectedTab?.selectedDeviceLogSessionID != stream.archiveID
+                && !tabs.contains { $0.physicalLogRoute?.source == .tailo(stream.id) }
+        }.sorted { $0.startedAt < $1.startedAt }
+        for stream in removable.prefix(tailoStreams.count - 12) {
+            stream.logTab?.discardPendingRuntimeLogs()
+            if stream.logTab != nil {
+                logArchive.finish(stream.archiveID, status: "设备日志已结束")
+                removeDeviceLogSession(stream.archiveID)
+            }
+            tailoStreams.removeValue(forKey: stream.id)
+        }
+    }
+
+    func appendPhysicalLogLines(_ lines: [PhysicalLogLine], to tab: ProjectTabModel, source: RuntimeLogSource, archiveID: UUID? = nil) {
+        for line in lines where !line.text.isEmpty && line.receivedAt >= (tab.physicalLogRoute?.clearedAt ?? .distantPast) {
+            let entry = RuntimeLogEntry(id: tab.nextLogSequence, timestamp: line.receivedAt, level: .unknown, source: source, subsystem: "", category: "", process: tab.displayTitle, thread: "", message: line.text)
+            appendRuntimeEntry(entry, to: tab, archiveID: archiveID)
+        }
+    }
+
+    func appendPhysicalConsole(_ lines: [String], receivedAt: Date, tabID: ProjectID, job: ActiveJob) {
+        guard let tab = tab(for: tabID), tab.activeJob?.id == job.id, let route = tab.physicalLogRoute,
+              receivedAt >= (route.clearedAt ?? .distantPast) else {
+            return
+        }
+        let batch = lines.filter { !$0.isEmpty }.map { PhysicalLogLine(receivedAt: receivedAt, text: $0) }
+        switch route.source {
+        case .waiting:
+            route.standby.append(batch)
+        case .tailo:
+            if let disconnectedAt = route.tailoDisconnectedAt, receivedAt >= disconnectedAt {
+                route.standby.append(batch)
+            }
+        case .console:
+            if receivedAt >= (route.consoleFrom ?? .distantPast) {
+                appendPhysicalLogLines(batch, to: tab, source: .console)
+            }
+        }
+    }
+
+    func selectPhysicalConsole(_ tab: ProjectTabModel, route: PhysicalRunLogRoute) {
+        route.deadline?.cancel()
+        route.deadline = nil
+        route.source = .console
+        route.consoleFrom = route.tailoDisconnectedAt
+        route.tailoDisconnectedAt = nil
+        tab.consoleSourceState = route.consoleAvailable ? .streaming : .degraded
+        if let consoleFrom = route.consoleFrom {
+            let message = "Tailo 连接中断，已切换到真机控制台日志"
+            appendPhysicalLogLines([PhysicalLogLine(receivedAt: max(consoleFrom, route.clearedAt ?? .distantPast), text: message)], to: tab, source: .system)
+        }
+        appendPhysicalLogLines(route.standby.take(), to: tab, source: .console)
+    }
+
+    func waitForTailoReconnect(_ tab: ProjectTabModel, route: PhysicalRunLogRoute) {
+        if route.tailoDisconnectedAt == nil {
+            route.tailoDisconnectedAt = Date()
+            tab.consoleSourceState = .connecting
+        }
+        guard tab.runPhase == .running, route.deadline == nil else {
+            return
+        }
+        // 控制台在首次启动时已经接好，切换后保留它作为本轮唯一来源。
+        route.deadline = Task { [weak self, weak tab, weak route] in
+            do {
+                try await Task.sleep(for: .seconds(2))
+            } catch {
+                return
+            }
+            guard let self, let tab, let route, tab.physicalLogRoute === route, tab.runPhase == .running else {
+                return
+            }
+            if route.consoleAvailable {
+                self.selectPhysicalConsole(tab, route: route)
+            } else {
+                route.deadline = nil
+                tab.consoleSourceState = .degraded
+            }
+        }
+    }
+
+    func waitForInitialTailo(_ tab: ProjectTabModel, route: PhysicalRunLogRoute) {
+        guard route.source == .waiting else {
+            return
+        }
+        route.deadline = Task { [weak self, weak tab, weak route] in
+            do {
+                try await Task.sleep(for: .seconds(3))
+            } catch {
+                return
+            }
+            guard let self, let tab, let route, tab.physicalLogRoute === route, route.source == .waiting, tab.runPhase == .running else {
+                return
+            }
+            self.selectPhysicalConsole(tab, route: route)
+        }
+    }
+
+    func finishPhysicalLogRoute(_ tab: ProjectTabModel) {
+        guard let route = tab.physicalLogRoute else {
+            return
+        }
+        if route.source == .waiting {
+            selectPhysicalConsole(tab, route: route)
+        }
+        route.deadline?.cancel()
+        routePendingTailoLogs()
+        tab.physicalLogRoute = nil
+        routePendingTailoLogs()
     }
 }
 

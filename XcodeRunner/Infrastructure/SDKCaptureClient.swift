@@ -55,15 +55,13 @@ final class SDKCaptureClient {
             do {
                 let candidate: NWConnection
                 if let usbID {
-                    candidate = try await open(.unix(path: "/var/run/usbmuxd"))
-                    let result = try await usbRequest(candidate, values: ["MessageType": "Connect", "DeviceID": usbID, "PortNumber": Int(UInt16(port).bigEndian)])
-                    guard result["Number"] as? Int == 0 else { throw failure("设备 SDK 端口未监听") }
+                    candidate = try await openUSBPort(deviceID: usbID, port: UInt16(port))
                 } else {
                     candidate = try await open(.hostPort(host: "127.0.0.1", port: 5037))
                     try await adbRequest(candidate, "host:transport:\(deviceID)")
                     try await adbRequest(candidate, "tcp:\(port)")
                 }
-                let first = try await frame(candidate, timeout: 3)
+                let first = try await frame(candidate, timeout: 3, as: SDKCaptureEnvelope.self)
                 guard first.type == "hello", let hello = first.hello, hello.protocolVersion == 1, hello.source == "runner-sdk", hello.platform == platform, hello.bundleID == bundleID, hello.pid == pid else {
                     throw failure("SDK 身份不匹配")
                 }
@@ -93,9 +91,45 @@ final class SDKCaptureClient {
             }
         }
         while !stopped {
-            let envelope = try await frame(accepted, timeout: 35)
+            let envelope = try await frame(accepted, timeout: 35, as: SDKCaptureEnvelope.self)
             try checkActive()
             try onEvent(envelope)
+        }
+    }
+
+    // Tailo 与抓包 SDK 共用 USB 和帧传输，握手及日志消息使用各自协议。
+    func receiveTailo(serial: String, port: UInt16, onLog: (TailoConsoleEnvelope.Hello, TailoConsoleEnvelope.Log) -> Void) async throws {
+        defer { close() }
+        let deviceID = try await findUSBDevice(serial)
+        let connection = try await openUSBPort(deviceID: deviceID, port: port)
+        let frameLimit = 10 * 1024 * 1024
+        let first = try await frame(connection, timeout: 3, limit: frameLimit, as: TailoConsoleEnvelope.self)
+        guard first.type == "hello", let hello = first.hello, hello.protocolVersion == 1,
+              hello.source.hasPrefix("TailoCaptureKit/") else {
+            throw failure("设备端口未提供兼容的 Tailo 控制台协议")
+        }
+        try await sendFrame(connection, value: ["type": "hello_ack", "hello_ack": ["protocolVersion": 1, "accepted": true]])
+        heartbeat = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .seconds(4))
+                    guard let self else {
+                        return
+                    }
+                    let time = ISO8601DateFormatter().string(from: Date())
+                    try await self.sendFrame(connection, value: ["type": "ping", "ping": time])
+                } catch {
+                    connection.cancel()
+                    return
+                }
+            }
+        }
+        while !stopped {
+            let envelope = try await frame(connection, timeout: 10, limit: frameLimit, as: TailoConsoleEnvelope.self)
+            try checkActive()
+            if let log = envelope.log, envelope.type == "log" {
+                onLog(hello, log)
+            }
         }
     }
 
@@ -132,6 +166,15 @@ final class SDKCaptureClient {
         throw failure("连接设备服务超时")
     }
 
+    private func openUSBPort(deviceID: Int, port: UInt16) async throws -> NWConnection {
+        let candidate = try await open(.unix(path: "/var/run/usbmuxd"))
+        let result = try await usbRequest(candidate, values: ["MessageType": "Connect", "DeviceID": deviceID, "PortNumber": Int(port.bigEndian)])
+        guard result["Number"] as? Int == 0 else {
+            throw failure("设备 SDK 端口未监听")
+        }
+        return candidate
+    }
+
     private func send(_ connection: NWConnection, data: Data) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             connection.send(content: data, completion: .contentProcessed { error in
@@ -164,7 +207,7 @@ final class SDKCaptureClient {
         return result
     }
 
-    private func frame(_ connection: NWConnection, timeout: Int) async throws -> SDKCaptureEnvelope {
+    private func frame<Envelope: Decodable>(_ connection: NWConnection, timeout: Int, limit: Int = 2 * 1024 * 1024, as type: Envelope.Type) async throws -> Envelope {
         let timer = Task {
             try await Task.sleep(for: .seconds(timeout))
             connection.cancel()
@@ -172,8 +215,10 @@ final class SDKCaptureClient {
         defer { timer.cancel() }
         let header = try await read(connection, count: 4)
         let length = header.reduce(0) { ($0 << 8) | Int($1) }
-        guard length > 0, length <= 2 * 1024 * 1024 else { throw failure("SDK 数据帧长度无效") }
-        return try JSONDecoder().decode(SDKCaptureEnvelope.self, from: await read(connection, count: length))
+        guard length > 0, length <= limit else {
+            throw failure("SDK 数据帧长度无效")
+        }
+        return try JSONDecoder().decode(type, from: await read(connection, count: length))
     }
 
     private func sendFrame(_ connection: NWConnection, value: [String: Any]) async throws {

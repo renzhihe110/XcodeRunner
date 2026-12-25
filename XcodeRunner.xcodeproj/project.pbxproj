@@ -34,6 +34,7 @@
 		F09117000000000000000001 /* SigningEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = F09117000000000000000000; };
 		F09118000000000000000001 /* SDKCaptureClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = F09118000000000000000000; };
 		F09119000000000000000001 /* RuntimeLogFileExporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = F09119000000000000000000; };
+		F09120000000000000000001 /* TailoLogSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = F09120000000000000000000; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -66,6 +67,7 @@
 		F09117000000000000000000 /* SigningEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SigningEditor.swift; sourceTree = "<group>"; };
 		F09118000000000000000000 /* SDKCaptureClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SDKCaptureClient.swift; sourceTree = "<group>"; };
 		F09119000000000000000000 /* RuntimeLogFileExporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuntimeLogFileExporter.swift; sourceTree = "<group>"; };
+		F09120000000000000000000 /* TailoLogSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TailoLogSession.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -156,6 +158,7 @@
 				F09112000000000000000000 /* NetworkCaptureModel.swift */,
 				3C2CB8E13B310B0AAF21E6E0 /* DeviceExecutionRegistry.swift */,
 				E14B5133532727E90A93F150 /* WorkspaceModel.swift */,
+				F09120000000000000000000 /* TailoLogSession.swift */,
 			);
 			path = Application;
 			sourceTree = "<group>";
@@ -223,6 +226,7 @@
 				F09116000000000000000001 /* AndroidStudioConfigurations.swift in Sources */,
 				F09117000000000000000001 /* SigningEditor.swift in Sources */,
 				F09118000000000000000001 /* SDKCaptureClient.swift in Sources */,
+				F09120000000000000000001 /* TailoLogSession.swift in Sources */,
 				F09115000000000000000001 /* AndroidAdapter.swift in Sources */,
 				F09119000000000000000001 /* RuntimeLogFileExporter.swift in Sources */,
 				F09114000000000000000010 /* LogHistoryView.swift in Sources */,

@@ -307,6 +307,7 @@ enum RuntimeLogLevel: String, Codable, CaseIterable, Sendable {
 
 enum RuntimeLogSource: String, Codable, CaseIterable, Sendable {
     case console
+    case tailo
     case unified
     case system
 }

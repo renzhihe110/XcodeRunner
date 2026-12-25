@@ -337,6 +337,7 @@ private struct ProjectWorkspace: View {
     @EnvironmentObject private var workspace: WorkspaceModel
     @ObservedObject var tab: ProjectTabModel
     var body: some View {
+        let logTab = workspace.runtimeLogTab(for: tab)
         VStack(spacing: 0) {
             RunToolbar(tab: tab)
             // 日志连接单独占一行，避免挤压构建工具栏；在所有 Android 面板中可访问。
@@ -350,13 +351,13 @@ private struct ProjectWorkspace: View {
                 } else if tab.showBuildPane {
                     BuildDrawer(tab: tab)
                 } else {
-                    RuntimePane(tab: tab)
+                    RuntimePane(tab: logTab, project: tab).id(logTab.id)
                 }
             }.id(tab.id)
             if !tab.showNetworkPane, tab.showBuildSummary, tab.buildSummary != nil || !tab.buildLines.isEmpty {
                 BuildSummaryCard(tab: tab).id(tab.id).padding(.horizontal, 8).padding(.vertical, 6)
             }
-            StatusBar(tab: tab)
+            StatusBar(tab: tab.showBuildPane || tab.showNetworkPane ? tab : logTab)
         }
         // 仅改变已有内容的透明度，不通过新增 id 重建工具栏、弹窗或日志视图。
         .keyframeAnimator(initialValue: 1.0, trigger: tab.id) { [reduceMotion] content, opacity in
@@ -959,6 +960,7 @@ private struct RuntimePane: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var workspace: WorkspaceModel
     @ObservedObject var tab: ProjectTabModel
+    @ObservedObject var project: ProjectTabModel
     @EnvironmentObject private var windowControls: RunnerWindowControls
     // 筛选和会话详情使用浮层，工具栏始终保持单行。
     @State private var showsFilters = false
@@ -978,10 +980,10 @@ private struct RuntimePane: View {
                 Button {
                     showsSession.toggle()
                 } label: {
-                    HStack { Text(tab.generation > 0 ? "第 \(tab.generation) 次运行" : "尚未运行"); Spacer(minLength: 6); Image(systemName: "chevron.down").font(.system(size: 10)).foregroundStyle(RunnerPalette.secondary) }.padding(.horizontal, 11).frame(width: 130, height: 30).runnerBorder()
+                    HStack { Text(sessionTitle); Spacer(minLength: 6); Image(systemName: "chevron.down").font(.system(size: 10)).foregroundStyle(RunnerPalette.secondary) }.padding(.horizontal, 11).frame(width: 130, height: 30).runnerBorder()
                 }.buttonStyle(RunnerMotionButtonStyle()).accessibilityLabel("运行会话详情").popover(isPresented: $showsSession) {
                     VStack(alignment: .leading, spacing: 12) {
-                        Text(tab.generation > 0 ? "第 \(tab.generation) 次运行" : "尚未运行").fontWeight(.semibold)
+                        Text(sessionTitle).fontWeight(.semibold)
                         HStack { Text("开始时间"); Spacer(); Text(tab.runStartedAt?.formatted(date: .omitted, time: .standard) ?? "—").monospacedDigit() }
                         HStack { Text("运行时长"); Spacer(); RunDuration(tab: tab) }
                         // 最近错误独立于弹窗保留，关闭提示后仍可复制排查。
@@ -993,6 +995,7 @@ private struct RuntimePane: View {
                         Text(tab.logArchiveError == nil ? "每次运行自动保存，保留最近 40 次" : "历史保存异常，实时日志仍可查看").font(.caption).foregroundStyle(RunnerPalette.secondary)
                     }.padding(16).frame(width: 280)
                 }
+                sessionPicker
                 RuntimeFilterField(tab: tab).frame(minWidth: 200, maxWidth: .infinity).zIndex(2)
                 Button {
                     showsFilters.toggle()
@@ -1059,6 +1062,36 @@ private struct RuntimePane: View {
             }
         }
     }
+
+    private var sessionTitle: String {
+        if let deviceLogSource = tab.deviceLogSource {
+            return deviceLogSource.title
+        }
+        return tab.generation > 0 ? "第 \(tab.generation) 次运行" : "尚未运行"
+    }
+
+    @ViewBuilder private var sessionPicker: some View {
+        let sessions = workspace.runtimeLogSessions(for: project)
+        let canCollect = workspace.destinations.contains { device in
+            device.id == project.selectedDestinationID && device.physical != nil
+        }
+        if !sessions.isEmpty || canCollect {
+            Menu {
+                Picker("日志会话", selection: $project.selectedDeviceLogSessionID) {
+                    Text("当前运行").tag(nil as UUID?)
+                    ForEach(sessions) { session in
+                        Text("\(session.logTab.displayTitle) · \(session.startedAt.formatted(date: .omitted, time: .standard))").tag(Optional(session.id))
+                    }
+                }
+            } label: {
+                Label("日志会话", systemImage: "rectangle.stack")
+            }
+            .fixedSize()
+            .accessibilityLabel("日志会话")
+            .accessibilityValue(tab.deviceLogSource == nil ? "当前运行" : tab.displayTitle)
+        }
+    }
+
     // 筛选绑定沿用当前会话；激活数量提示隐藏在浮层中的条件。
     private var activeFilterCount: Int {
         [tab.selectedLevel != nil, tab.selectedSource != nil, tab.selectedSubsystem != nil, tab.selectedProcess != nil, tab.selectedThread != nil, !tab.includeText.isEmpty, !tab.excludeText.isEmpty].filter { $0 }.count
@@ -1787,7 +1820,23 @@ private struct StatusBar: View {
         }.font(.system(size: 12)).padding(.horizontal, 22).frame(height: 50).background(RunnerPalette.chrome).overlay(alignment: .top) { RunnerPalette.border.frame(height: 1) }.help("\(workspace.environmentMessage) · \(tab.statusMessage)")
     }
     private var sourceColor: Color { tab.unifiedSourceState == .streaming || tab.consoleSourceState == .streaming ? RunnerPalette.teal : (tab.consoleSourceState == .degraded || tab.unifiedSourceState == .degraded ? RunnerPalette.warning : RunnerPalette.muted) }
-    private var sourceLabel: String { let device = workspace.destinations.first { $0.id == tab.selectedDestinationID }.map { $0.simulator != nil ? "模拟器" : $0.name } ?? "未选择设备"; let source = tab.unifiedSourceState == .streaming ? "统一日志采集中" : (tab.consoleSourceState == .streaming ? "控制台日志采集中" : (tab.consoleSourceState == .degraded ? "控制台日志连接异常" : "日志采集已停止")); return "\(device)   ·   \(source)" }
+    private var sourceLabel: String {
+        let device = workspace.destinations.first { $0.id == tab.selectedDestinationID }.map { $0.simulator != nil ? "模拟器" : $0.name } ?? "未选择设备"
+        if tab.usesTailoLogSource {
+            let status = switch tab.consoleSourceState {
+            case .streaming: "Tailo 日志采集中"
+            case .connecting: "等待 Tailo 重连"
+            case .degraded: "Tailo 日志连接异常"
+            default: "Tailo 日志采集已停止"
+            }
+            return "\(device)   ·   \(status)"
+        }
+        if tab.physicalLogRoute?.source == .waiting, tab.consoleSourceState == .connecting {
+            return "\(device)   ·   正在连接真机日志"
+        }
+        let source = tab.unifiedSourceState == .streaming ? "统一日志采集中" : (tab.consoleSourceState == .streaming ? "控制台日志采集中" : (tab.consoleSourceState == .degraded ? "控制台日志连接异常" : "日志采集已停止"))
+        return "\(device)   ·   \(source)"
+    }
 }
 
 private struct RunDuration: View {
@@ -1886,11 +1935,12 @@ extension RuntimeLogLevel {
     var displayColor: Color { switch self { case .error, .fault: return RunnerPalette.danger; case .warning: return RunnerPalette.warning; case .debug, .trace: return RunnerPalette.accent; case .info, .notice: return RunnerPalette.success; case .unknown: return RunnerPalette.secondary } }
 }
 
-// 来源名称与筛选菜单统一，保留底层 console / unified / system 标识。
+// 来源名称与筛选菜单统一，历史记录沿用原有来源标识。
 extension RuntimeLogSource {
     var displayName: String {
         switch self {
         case .console: return "控制台"
+        case .tailo: return "Tailo"
         case .unified: return "统一日志"
         case .system: return "系统"
         }
