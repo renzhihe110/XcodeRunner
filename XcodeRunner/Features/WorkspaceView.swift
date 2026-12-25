@@ -767,11 +767,12 @@ private struct AndroidLogConnectionBar: View {
     @EnvironmentObject private var workspace: WorkspaceModel
     @ObservedObject var tab: ProjectTabModel
     @State private var showsPackages = false
-    private var connected: Bool {
-        tab.isBusy && (tab.runPhase == .running || tab.activeJob?.androidLogsOnly == true)
-    }
 
     var body: some View {
+        let automaticStatus = workspace.automaticAndroidLogStatus(for: tab)
+        let connected = automaticStatus != nil || (tab.isBusy && (tab.runPhase == .running || tab.activeJob?.androidLogsOnly == true))
+        let manualStatus = connected ? "正在监听 · \(tab.activeJob?.androidConfiguration?.packageName ?? tab.androidLogPackageName)" : "使用上方所选设备 · 设备和包名自动记忆"
+        let connectionStatus = automaticStatus ?? manualStatus
         HStack(spacing: 12) {
             Text("日志包名").foregroundStyle(RunnerPalette.secondary)
             Button {
@@ -791,7 +792,7 @@ private struct AndroidLogConnectionBar: View {
                     workspace.connectAndroidLogs(tab.id)
                 }
             }.disabled(tab.runPhase == .stopping || tab.isRefreshingSession || (!connected && !workspace.canConnectAndroidLogs(tab.id))).help("仅连接或断开所选设备的应用日志，不启动或停止 App。手动重启 App 后继续接收日志。")
-            Text(connected ? "正在监听：\(tab.activeJob?.androidConfiguration?.packageName ?? tab.androidLogPackageName)" : "使用上方所选设备 · 设备和包名自动记忆").font(.caption).foregroundStyle(RunnerPalette.secondary).lineLimit(1)
+            Text(connectionStatus).font(.caption).foregroundStyle(RunnerPalette.secondary).lineLimit(1).help(connectionStatus)
             Spacer(minLength: 0)
         }.padding(.horizontal, 20).padding(.vertical, 8).background(RunnerPalette.chrome)
     }
@@ -1073,7 +1074,7 @@ private struct RuntimePane: View {
     @ViewBuilder private var sessionPicker: some View {
         let sessions = workspace.runtimeLogSessions(for: project)
         let canCollect = workspace.destinations.contains { device in
-            device.id == project.selectedDestinationID && device.physical != nil
+            device.id == project.selectedDestinationID && (device.physical != nil || (device.android != nil && !project.androidLogPackageName.isEmpty))
         }
         if !sessions.isEmpty || canCollect {
             Menu {
@@ -1828,6 +1829,14 @@ private struct StatusBar: View {
             case .connecting: "等待 Tailo 重连"
             case .degraded: "Tailo 日志连接异常"
             default: "Tailo 日志采集已停止"
+            }
+            return "\(device)   ·   \(status)"
+        }
+        if case .android? = tab.deviceLogSource {
+            let status = switch tab.consoleSourceState {
+            case .streaming: "adb logcat 采集中"
+            case .degraded: "adb logcat 连接中断"
+            default: "adb logcat 已断开"
             }
             return "\(device)   ·   \(status)"
         }

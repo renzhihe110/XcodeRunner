@@ -218,7 +218,8 @@ actor AndroidAdapter {
         }
         let help = try await query(["logcat", "--help"], destination: destination)
         // 部分 Android 版本将帮助写到 stderr，即使退出码为 0 也必须检查两路。
-        guard (help.stdoutText + help.stderrText).contains("uid") else {
+        let helpText = help.stdoutText + help.stderrText
+        guard helpText.contains("uid") else {
             throw AndroidRunnerError(message: "设备 logcat 不支持 UID 日志标识，无法跨进程重启持续采集。")
         }
         var start = epoch
@@ -229,7 +230,12 @@ actor AndroidAdapter {
         guard let start else {
             throw AndroidRunnerError(message: "无法读取 Android 设备时间。")
         }
-        return (try adbSpec(["logcat", "-v", "threadtime,epoch,uid", "-T", "\(start).000", "*:V"], destination: destination), uid)
+        var arguments = ["logcat", "-v", "threadtime,epoch,uid", "-T", "\(start).000"]
+        if helpText.contains("--uid=") {
+            arguments.append("--uid=\(uid)")
+        }
+        arguments.append("*:V")
+        return (try adbSpec(arguments, destination: destination), uid)
     }
 
     // 先严格核对 UID 再交给通用日志解析；分隔行、其他应用和缺少 UID 的行不进入归档。

@@ -292,6 +292,11 @@ enum WorkspaceRunnerError: LocalizedError {
 
 // MARK: - Window-level workspace model
 
+private struct AndroidLogTarget: Equatable {
+    let destination: AndroidDestination
+    let packageName: String
+}
+
 @MainActor
 final class WorkspaceModel: ObservableObject {
     // 全局保存上次成功打开仓库的应用路径，自选应用也可在重启后恢复。
@@ -314,6 +319,7 @@ final class WorkspaceModel: ObservableObject {
         didSet {
             if selectedTabID != oldValue {
                 updateTailoMonitoring()
+                updateAndroidLogMonitoring()
             }
         }
     }
@@ -323,6 +329,11 @@ final class WorkspaceModel: ObservableObject {
     private var tailoMonitorID = UUID()
     private var tailoMonitorTask: Task<Void, Never>?
     private var deviceLogShutdownCount = 0
+    private var androidLogTarget: AndroidLogTarget?
+    private var pausedAndroidLogTarget: AndroidLogTarget?
+    private var androidLogMonitorID = UUID()
+    private var androidLogMonitorTask: Task<Void, Never>?
+    @Published private var androidLogStatus: String?
     // 主过滤框历史全局共享；独立键不会改变原有工作区解码格式。
     @Published private(set) var filterHistory = Array((UserDefaults.standard.stringArray(forKey: "runtime-filter-history-v1") ?? []).prefix(5))
     @Published var destinations: [RunDestination] = []
@@ -386,6 +397,13 @@ final class WorkspaceModel: ObservableObject {
 
     func runtimeLogTab(for project: ProjectTabModel) -> ProjectTabModel {
         runtimeLogSessions(for: project).first { $0.id == project.selectedDeviceLogSessionID }?.logTab ?? project
+    }
+
+    func automaticAndroidLogStatus(for project: ProjectTabModel) -> String? {
+        guard let androidLogTarget, selectedAndroidLogTarget(for: project) == androidLogTarget else {
+            return nil
+        }
+        return androidLogStatus
     }
 
     private func runtimeLogTab(withID id: ProjectID) -> ProjectTabModel? {
@@ -752,6 +770,7 @@ final class WorkspaceModel: ObservableObject {
         tab.selectedScheme = configuration.task
         tab.metadata = ProjectMetadata(name: tab.container.displayName, schemes: [configuration.task], configurations: ["Android"], targets: [])
         tab.lastSuccessfulInstall = nil
+        updateAndroidLogMonitoring()
         persistWorkspace()
     }
 
@@ -767,7 +786,11 @@ final class WorkspaceModel: ObservableObject {
         guard let tab = tab(for: tabID), !tab.isBusy, !tab.isRefreshingSession else {
             return
         }
-        tab.androidLogPackageName = package
+        if tab.androidLogPackageName != package {
+            tab.selectedDeviceLogSessionID = nil
+            tab.androidLogPackageName = package
+            updateAndroidLogMonitoring()
+        }
         persistWorkspace()
     }
 
@@ -783,12 +806,25 @@ final class WorkspaceModel: ObservableObject {
         guard canConnectAndroidLogs(tabID), let tab = tab(for: tabID), let destination = destinationsFor(tab).first(where: { $0.id == tab.selectedDestinationID }) else {
             return
         }
+        if tab.id == selectedTabID, tab.loadState == .ready,
+           let target = selectedAndroidLogTarget(for: tab), target == pausedAndroidLogTarget {
+            pausedAndroidLogTarget = nil
+            updateAndroidLogMonitoring()
+            return
+        }
         beginJob(tab: tab, context: (tab.selectedScheme, "Android", destination), quickRestartApplication: nil, androidLogsOnly: true)
     }
 
     // 无论日志来自独立连接还是 Run，断开都只清理采集并释放租约，不停止应用。
     func disconnectAndroidLogs(_ tabID: ProjectID) {
-        guard let tab = tab(for: tabID), tab.container.kind == .android, !tab.isRefreshingSession, tab.runPhase == .running || tab.activeJob?.androidLogsOnly == true else {
+        guard let tab = tab(for: tabID), tab.container.kind == .android, !tab.isRefreshingSession else {
+            return
+        }
+        if let target = selectedAndroidLogTarget(for: tab) {
+            pausedAndroidLogTarget = target
+            updateAndroidLogMonitoring()
+        }
+        guard tab.runPhase == .running || tab.activeJob?.androidLogsOnly == true else {
             return
         }
         tab.isRestarting = false
@@ -876,6 +912,7 @@ final class WorkspaceModel: ObservableObject {
         tab.selectedDestinationID = destinationID
         tab.lastSuccessfulInstall = nil
         updateTailoMonitoring()
+        updateAndroidLogMonitoring()
         persistWorkspace()
     }
 
@@ -943,6 +980,7 @@ final class WorkspaceModel: ObservableObject {
             }
         }
         updateTailoMonitoring()
+        updateAndroidLogMonitoring()
         if selectionChanged { persistWorkspace() }
     }
 
@@ -1101,8 +1139,11 @@ final class WorkspaceModel: ObservableObject {
         deviceLogShutdownCount += 1
         defer { deviceLogShutdownCount -= 1 }
         let tailoTask = tailoMonitorTask
+        let androidTask = androidLogMonitorTask
         changeTailoDevice(to: nil)
+        changeAndroidLogTarget(to: nil)
         await tailoTask?.value
+        await androidTask?.value
         // 正常退出等待清理、同步、Kill 和输出消费者结束，避免遗留管道或临时脚本。
         gradleKillTask?.cancel()
         await gradleKillTask?.value
@@ -1581,6 +1622,9 @@ final class WorkspaceModel: ObservableObject {
         }
         let job = ActiveJob(id: JobID(), generation: tab.generation, container: tab.container, scheme: context.scheme, configuration: context.configuration, destination: context.destination, bundleIdentifier: quickRestartApplication?.bundleIdentifier, processIdentifier: nil, physicalOwnership: nil, androidConfiguration: androidConfiguration, androidLogsOnly: androidLogsOnly, androidBuildsWithGradle: tab.container.kind == .android && !launchInstalled && !androidLogsOnly, autoAttachDebugger: autoAttachDebugger)
         tab.activeJob = job
+        if job.destination.android != nil {
+            updateAndroidLogMonitoring()
+        }
         // 每次实际创建的运行作业单独建档；清空和内存淘汰不影响历史文件。
         tab.logArchiveError = nil
         let archivedRun = ArchivedRun(id: job.id.rawValue, projectName: tab.displayTitle, projectPath: tab.container.url.path, scheme: job.scheme, configuration: job.configuration, deviceName: job.destination.name, operation: androidLogsOnly ? "连接日志" : launchInstalled ? "直接启动" : (quickRestartApplication == nil ? "Run" : "快速重启"), startedAt: tab.runStartedAt ?? Date(), ownerPID: ProcessInfo.processInfo.processIdentifier, status: "运行中")
@@ -1917,9 +1961,6 @@ final class WorkspaceModel: ObservableObject {
         try ensureCurrent(tabID: tabID, job: job)
         setPhase(.preparingLogs, message: "正在连接真机控制台日志…", tabID: tabID, job: job)
         let consoleExecutionID = ExecutionID()
-        // 真机 App 会把 NSLog、os_log 适配层及部分框架日志写到 stderr；两路必须独立分帧后汇入同一 Console。
-        let consoleStdoutFramer = UTF8LineFramer()
-        let consoleStderrFramer = UTF8LineFramer()
         let launchJSONURL = directory.appendingPathComponent("Launch.json")
         // 每次启动独立清空错误，旧作业回调通过作业身份和阶段校验隔离。
         tab(for: tabID)?.physicalLaunchError = nil
@@ -1948,8 +1989,6 @@ final class WorkspaceModel: ObservableObject {
                 let result = try await self.streamCommandLines(consoleSpec) { [weak self] lines, _, receivedAt in
                     self?.appendPhysicalConsole(lines, receivedAt: receivedAt, tabID: tabID, job: job)
                 }
-                if let tail = await consoleStdoutFramer.finish() { self.appendConsoleLines([tail], tabID: tabID, job: job) }
-                if let tail = await consoleStderrFramer.finish() { self.appendConsoleLines([tail], tabID: tabID, job: job) }
                 // 非零退出优先传递真实原因，避免继续等待不存在的 App 进程。
                 if result.exitCode != 0 { launchError = PhysicalDeviceAdapterError.launchFailure(from: result); consoleErrorMessage = launchError?.localizedDescription } else if !Self.isParseableJSONObject(at: launchJSONURL) { consoleErrorMessage = "Launch JSON unavailable" }
             } catch {
@@ -2139,6 +2178,9 @@ final class WorkspaceModel: ObservableObject {
             tab.statusMessage = "日志已断开"
         }
         logArchive.finish(job.id.rawValue, status: tab.statusMessage)
+        if job.destination.android != nil {
+            updateAndroidLogMonitoring()
+        }
     }
 
     private func failJob(tabID: ProjectID, job: ActiveJob, error: Error, startedAt: Date) async {
@@ -2186,6 +2228,9 @@ final class WorkspaceModel: ObservableObject {
             checkCrashReport(tab: tab, job: job, launch: failedLaunch, processIdentifier: nil, exitedAt: failureObservedAt, fallbackStatus: failureStatus)
         } else {
             logArchive.finish(job.id.rawValue, status: failureStatus)
+        }
+        if job.destination.android != nil {
+            updateAndroidLogMonitoring()
         }
     }
 
@@ -2399,6 +2444,7 @@ final class WorkspaceModel: ObservableObject {
             }
             tab.loadState = .ready
             tab.statusMessage = tab.androidConfiguration.packageName.isEmpty ? "请填写 Android 运行配置" : "就绪"
+            updateAndroidLogMonitoring()
             persistWorkspace()
             return
         }
@@ -2722,6 +2768,106 @@ final class WorkspaceModel: ObservableObject {
 // MARK: - Device sessions and physical Run log source
 
 private extension WorkspaceModel {
+    func selectedAndroidLogTarget(for project: ProjectTabModel) -> AndroidLogTarget? {
+        guard project.container.kind == .android, !project.androidLogPackageName.isEmpty else {
+            return nil
+        }
+        // 设备临时离线时，已选目标的采集任务可以继续等待同一设备重连。
+        let remembered = androidLogTarget?.destination.id == project.selectedDestinationID ? androidLogTarget?.destination : nil
+        guard let destination = destinations.first(where: { $0.id == project.selectedDestinationID })?.android ?? remembered else {
+            return nil
+        }
+        return AndroidLogTarget(destination: destination, packageName: project.androidLogPackageName)
+    }
+
+    func updateAndroidLogMonitoring() {
+        guard deviceLogShutdownCount == 0 else {
+            return
+        }
+        guard let project = selectedTab, project.loadState == .ready, project.activeJob == nil,
+              let target = selectedAndroidLogTarget(for: project), target != pausedAndroidLogTarget,
+              !tabs.contains(where: { tab in
+                  tab.activeJob?.destination.id == target.destination.id && tab.activeJob?.androidConfiguration?.packageName == target.packageName
+              }) else {
+            changeAndroidLogTarget(to: nil)
+            return
+        }
+        changeAndroidLogTarget(to: target)
+    }
+
+    func changeAndroidLogTarget(to target: AndroidLogTarget?) {
+        guard androidLogTarget != target else {
+            return
+        }
+        let previous = androidLogMonitorTask
+        previous?.cancel()
+        let monitorID = UUID()
+        androidLogMonitorID = monitorID
+        androidLogTarget = target
+        androidLogStatus = target.map { "正在连接 · \($0.packageName)" }
+        // 切换设备或包名时先排空旧命令，避免同一时间采集两台设备。
+        androidLogMonitorTask = Task { [weak self] in
+            await previous?.value
+            guard !Task.isCancelled, let self, let target else {
+                return
+            }
+            await self.monitorAndroidLogs(target, monitorID: monitorID)
+        }
+    }
+
+    func monitorAndroidLogs(_ target: AndroidLogTarget, monitorID: UUID) async {
+        let destination = RunDestination.android(target.destination)
+        while !Task.isCancelled && androidLogMonitorID == monitorID {
+            var session: DeviceLogSession?
+            let message: String
+            do {
+                let logs = try await android.logSpec(package: target.packageName, destination: target.destination)
+                guard !Task.isCancelled, androidLogMonitorID == monitorID else {
+                    return
+                }
+                androidLogStatus = "正在监听 · \(target.packageName)"
+                let result = try await streamCommandLines(logs.command) { [weak self] lines, stream, receivedAt in
+                    guard let self, self.androidLogMonitorID == monitorID, stream == .stdout else {
+                        return
+                    }
+                    let matching = lines.compactMap { AndroidAdapter.logLine($0, matchingUID: logs.uid) }
+                    guard !matching.isEmpty else {
+                        return
+                    }
+                    if session == nil {
+                        session = self.openDeviceLogSession(id: UUID(), device: destination, title: "Android · \(target.packageName)", source: .android(packageName: target.packageName), startedAt: receivedAt)
+                        let androidSessions = self.deviceLogSessions.filter { $0.device.android != nil }
+                        for old in androidSessions.dropFirst(12) where self.selectedTab?.selectedDeviceLogSessionID != old.id {
+                            self.removeDeviceLogSession(old.id)
+                        }
+                    }
+                    if let session {
+                        let origin = RuntimeLogFileOrigin(destination: destination, bundleIdentifier: target.packageName)
+                        for line in matching {
+                            var entry = AndroidAdapter.logEntry(line, id: session.logTab.nextLogSequence)
+                            entry.packageName = target.packageName
+                            entry.fileOrigin = origin
+                            self.appendRuntimeEntry(entry, to: session.logTab, archiveID: session.id)
+                        }
+                    }
+                }
+                message = "adb logcat 已退出（exit \(result.exitCode)）"
+            } catch {
+                message = error.localizedDescription
+            }
+            if let session {
+                flushRuntimeLogs(session.logTab)
+                session.logTab.consoleSourceState = Task.isCancelled ? .stopped : .degraded
+                logArchive.finish(session.id, status: Task.isCancelled ? "设备日志已结束" : "设备日志连接已中断")
+            }
+            guard !Task.isCancelled, androidLogMonitorID == monitorID else {
+                return
+            }
+            androidLogStatus = "\(message) · 将自动重连"
+            try? await Task.sleep(for: .seconds(3))
+        }
+    }
+
     func updateTailoMonitoring() {
         #if DEBUG
         guard !ProcessInfo.processInfo.arguments.contains("--design-preview") else {
