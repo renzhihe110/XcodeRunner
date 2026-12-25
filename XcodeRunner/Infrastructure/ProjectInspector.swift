@@ -134,7 +134,7 @@ actor ProjectInspector {
 }
 
 // MARK: - Xcode 菜单展示；CLI 仍决定 Scheme 是否存在，只读当前用户的隐藏与排序设置。
-private enum XcodeSchemeMenu {
+enum XcodeSchemeMenu {
     private struct State { let shown: Bool; let order: Int? }
 
     static func visibleSchemes(_ schemes: [String], in container: URL) -> [String] {
@@ -169,7 +169,7 @@ private enum XcodeSchemeMenu {
     private static func pathURL(_ path: String, relativeTo base: URL) -> URL? { guard !path.contains("$("), !path.contains("${") else { return nil }; return (path.hasPrefix("/") ? URL(fileURLWithPath: path) : base.appendingPathComponent(path)).standardizedFileURL }
 
     // Workspace 的 Group 会改变 group: 引用基准；container: 始终相对于当前 workspace 所在目录。
-    private static func workspaceReferences(at url: URL) -> [URL] {
+    static func workspaceReferences(at url: URL) -> [URL] {
         guard let document = try? XMLDocument(contentsOf: url.appendingPathComponent("contents.xcworkspacedata"), options: [.nodeLoadExternalEntitiesNever]), let root = document.rootElement() else { return [] }
         let containerDirectory = url.deletingLastPathComponent()
         var references: [URL] = []
@@ -191,7 +191,7 @@ private enum XcodeSchemeMenu {
     }
 
     // Pods 聚合 project 的 projectReferences 指向独立依赖工程，必须解析 group 路径才能读取其隐藏设置。
-    private static func projectReferences(at url: URL) -> [URL] {
+    static func projectReferences(at url: URL) -> [URL] {
         guard url.pathExtension == "xcodeproj", let plist = dictionary(at: url.appendingPathComponent("project.pbxproj")), let objects = plist["objects"] as? [String: [String: Any]], let rootID = plist["rootObject"] as? String, let project = objects[rootID], let mainGroup = project["mainGroup"] as? String else { return [] }
         let projectRoot = pathURL(project["projectDirPath"] as? String ?? "", relativeTo: url.deletingLastPathComponent()) ?? url.deletingLastPathComponent()
         let projectIDs = Set((project["projectReferences"] as? [[String: Any]] ?? []).compactMap { $0["ProjectRef"] as? String })

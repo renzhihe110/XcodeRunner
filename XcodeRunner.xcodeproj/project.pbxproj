@@ -17,6 +17,7 @@
 		8AF934BE21F85BC98C5DA477 /* WorkspaceModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = E14B5133532727E90A93F150 /* WorkspaceModel.swift */; };
 		8BF900429FC72B73D4CEC559 /* DeviceExecutionRegistry.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3C2CB8E13B310B0AAF21E6E0 /* DeviceExecutionRegistry.swift */; };
 		972AF8E9CD294229046CCD04 /* ProjectInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 167C1B8B4D180FBD6D527882 /* ProjectInspector.swift */; };
+		F09117000000000000000001 /* SigningEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = F09117000000000000000000; };
 		985945D6694BC196B260061D /* WorkspacePersistence.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7388D33AAC00301081AC76C3 /* WorkspacePersistence.swift */; };
 		AD8C04C6C134536843DF1DAA /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = 65AFE0FD3B0DF1950862114F /* Models.swift */; };
 		B74B0799E70024F85C989FCD /* SimulatorAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = D07ED63D45348690788DF070 /* SimulatorAdapter.swift */; };
@@ -32,6 +33,7 @@
 		05EDD07EAF52473E08052AA4 /* WorkspaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceView.swift; sourceTree = "<group>"; };
 		07817B40794F3C263F091589 /* ToolchainGate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolchainGate.swift; sourceTree = "<group>"; };
 		167C1B8B4D180FBD6D527882 /* ProjectInspector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectInspector.swift; sourceTree = "<group>"; };
+		F09117000000000000000000 /* SigningEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SigningEditor.swift; sourceTree = "<group>"; };
 		3C2CB8E13B310B0AAF21E6E0 /* DeviceExecutionRegistry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceExecutionRegistry.swift; sourceTree = "<group>"; };
 		4E38B068F2A6503B17D913DE /* RuntimeLogTable.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuntimeLogTable.swift; sourceTree = "<group>"; };
 		65AFE0FD3B0DF1950862114F /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
@@ -115,6 +117,7 @@
 				B6C03C99ADE51E63BAB083FC /* CommandSupervisor.swift */,
 				FA0E5771ECDB410C5E52D9C3 /* PhysicalDeviceAdapter.swift */,
 				167C1B8B4D180FBD6D527882 /* ProjectInspector.swift */,
+				F09117000000000000000000 /* SigningEditor.swift */,
 				D07ED63D45348690788DF070 /* SimulatorAdapter.swift */,
 				E25A9C2E78C9F6FA2876AA7B /* TemporaryDirectoryManager.swift */,
 				07817B40794F3C263F091589 /* ToolchainGate.swift */,
@@ -202,6 +205,7 @@
 				AD8C04C6C134536843DF1DAA /* Models.swift in Sources */,
 				ECC498C4BBE1FDBADB39EDE6 /* PhysicalDeviceAdapter.swift in Sources */,
 				972AF8E9CD294229046CCD04 /* ProjectInspector.swift in Sources */,
+				F09117000000000000000001 /* SigningEditor.swift in Sources */,
 				63E34B6B93927378590BDD1C /* RuntimeLogTable.swift in Sources */,
 				B74B0799E70024F85C989FCD /* SimulatorAdapter.swift in Sources */,
 				89C6B1D39382CD3E7537AC11 /* TemporaryDirectoryManager.swift in Sources */,

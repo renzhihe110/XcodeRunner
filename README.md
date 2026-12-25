@@ -84,11 +84,23 @@ open '.derived-data/Build/Products/Debug/Xcode Runner.app'
 ## 安全与功能边界
 
 - 物理设备 Run 会构建并安装当前项目；Quick Restart 只查询设备与 App、执行安全停止并重新启动 Console，不构建或安装。
-- 当前版本不扫描或修改 Apple Developer 资产，不启用在线 Provisioning，不写回项目签名设置。
+- 签名面板只读取本机签名身份和描述文件，不启用在线 Provisioning。只有点击「保存到工程」才写回工程签名设置。
 - Simulator Build 沿用工程原有设置，不进行隐藏的第二次 Build。
 - 不终止未知 PID，不按进程名批量终止；PID 变化时状态降级为 unknown 并跳过 terminate。
 - 临时结果目录属于单次 Job，权限为 0700；清理前校验路径、目录类型、当前用户与 manifest。
 - Xcode Runner 当前为未签名、非沙盒的内部工具，以便读取本地工程和运行 Xcode CLI；分发给其他机器前需要单独完成 Developer ID 签名与公证。
+
+### iOS 工程签名设置
+
+在主窗口选中 iOS 真机，点击「签名」。当前 Scheme 的 Run 使用主窗口选中的构建配置。切换到其他 Scheme 或 Archive 时，按对应 Scheme 文件的用途解析配置。共用同一 Target 和配置的 Scheme 会同时受到保存操作的影响。缺失 Scheme 文件、同名文件或无法唯一匹配目标时禁止保存并提示原因。
+
+打开 Run 配置时，Runner 根据真机 UDID、Bundle ID、描述文件有效期和本机证书及私钥预选 iOS 开发签名。优先原 Team，其次匹配更精确的 Bundle ID，再优先有效期更长的描述文件。跨 Team 时显示原 Team 和推荐 Team。无法读取真机 UDID、无法确定 Bundle ID 或没有匹配组合时保留原配置并提示原因。Archive 不自动预选。
+
+可以手动调整 Team、描述文件、证书或切回自动管理签名。不可用的描述文件会显示原因并阻止保存。点击「取消」不会修改工程。最终签名和 Capabilities 以 Xcode 构建结果为准。
+
+签名面板默认选择「当前工程的 App 和扩展（全部配置）」，包括 Debug、Release 和自定义配置，保存前会显示目标数量和配置名称。默认范围不修改静态库、框架、聚合 Target 或 Project 级默认值。切换 Scheme 或用途时恢复默认范围。也可以手动选择「当前配置」「当前 Target 的所有配置」或「当前工程的所有 Target 和配置」，最后一项包含框架和静态库等原生 Target。手动签名会检查范围内各配置的 Bundle ID，发现不兼容时阻止保存并指出配置。所有修改先在内存中完成校验，全部成功后一次性原子写入，失败不留下部分修改。
+
+「保存到工程」直接更新范围内配置的签名字段（含 iphoneos 条件），保留其他配置、模拟器条件与工程其余内容。描述文件用 UUID 精确指定。保存前进行外部修改快照检查和语义差异校验，再原子写入；复杂签名条件会拒绝保存并提示在 Xcode 编辑。不会创建或下载签名资源，也不会自动修改 Bundle ID。Workspace 根据 Scheme 引用自动定位具体工程；运行中不可打开签名编辑。
 
 ## 已手工验证
 

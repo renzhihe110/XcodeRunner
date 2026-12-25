@@ -236,6 +236,7 @@ private struct RunProgressStatus: View {
 }
 
 private struct RunToolbar: View {
+    @State private var showsSigningSettings = false
     @EnvironmentObject private var workspace: WorkspaceModel
     @ObservedObject var tab: ProjectTabModel
     var body: some View {
@@ -250,6 +251,10 @@ private struct RunToolbar: View {
                 destinationMenu.frame(width: wide ? 254 : (geometry.size.width < 1_180 ? 176 : 208))
                 toolbarDivider
                 HStack(spacing: 8) {
+                    // 签名直接写入所选工程配置；任务执行期间禁止修改。
+                    action("签名", icon: "signature", color: RunnerPalette.accent, enabled: !tab.isBusy && !tab.isRefreshingSession) { showsSigningSettings = true }.sheet(isPresented: $showsSigningSettings) {
+                        SigningSettingsView(container: tab.container, initialScheme: tab.selectedScheme, runConfiguration: tab.selectedConfiguration, device: destination?.physical, schemes: tab.metadata?.schemes ?? []) { workspace.refreshSchemes(for: tab.id) }
+                    }
                     // 使用当前标签页的原始工程容器，兼容 project 和 workspace。
                     action("Xcode", icon: "hammer", color: RunnerPalette.accent, enabled: true) { workspace.openProjectInXcode(tab.id) }.help("使用 Xcode 打开当前工程").accessibilityLabel("使用 Xcode 打开当前工程")
                     // 首次运行后保留按钮可用，重新 Run 会安全停止旧任务并重新编译、安装与启动。
