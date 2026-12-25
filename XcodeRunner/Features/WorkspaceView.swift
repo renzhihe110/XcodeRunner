@@ -743,7 +743,15 @@ private struct RunToolbar: View {
                 }
             }
             if tab.container.kind != .android {
-                Section("真机") { ForEach(workspace.destinationsFor(tab).filter { $0.physical != nil }) { item in Button(item.displayName) { workspace.setDestination(item.id, for: tab.id) }.disabled(tab.isBusy || tab.isRefreshingSession) } }
+                Section("真机") {
+                    ForEach(workspace.destinationsFor(tab).filter { $0.physical != nil }) { item in
+                        Button(item.displayName) { workspace.setDestination(item.id, for: tab.id) }.disabled(tab.isBusy || tab.isRefreshingSession)
+                    }
+                    // 部分记录异常时，仍可选择已成功识别的设备。
+                    ForEach(Array(workspace.physicalDeviceNotices.enumerated()), id: \.offset) { _, notice in
+                        Text(notice)
+                    }
+                }
                 Section("模拟器") { ForEach(workspace.destinationsFor(tab).filter { $0.simulator != nil }) { item in Button(item.displayName) { workspace.setDestination(item.id, for: tab.id) }.disabled(tab.isBusy || tab.isRefreshingSession) } }
             }
             Divider()

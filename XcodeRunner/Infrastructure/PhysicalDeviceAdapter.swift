@@ -4,6 +4,7 @@ import Foundation
 
 enum PhysicalDeviceAdapterError: LocalizedError {
     case commandFailed(operation: String, exitCode: Int32)
+    case invalidInventory
     case ambiguousDevices
     case deviceUnavailable
     case capabilityUnavailable
@@ -21,6 +22,7 @@ enum PhysicalDeviceAdapterError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case let .commandFailed(operation, exitCode): return "\(operation) 失败（exit \(exitCode)）。"
+        case .invalidInventory: return "无法解析 devicectl 返回的设备列表，请检查 Xcode 版本和 JSON 格式。"
         case .ambiguousDevices: return "检测到多台有线 iOS 真机，已拒绝自动选择。"
         case .deviceUnavailable: return "所选有线 iOS 真机当前不可用。"
         case .capabilityUnavailable: return "真机未开放 Launch Application 或 Process Control 能力。"
@@ -44,7 +46,25 @@ enum PhysicalDeviceAdapterError: LocalizedError {
 // MARK: - devicectl inventory DTOs
 
 private struct PhysicalDeviceListEnvelopeDTO: Decodable { let result: PhysicalDeviceListResultDTO }
-private struct PhysicalDeviceListResultDTO: Decodable { let devices: [PhysicalDeviceDTO] }
+private struct PhysicalDeviceListResultDTO: Decodable { let devices: [PhysicalDeviceEntry] }
+
+// 每个元素独立解码，单条记录格式变化时仍保留其他设备。
+private enum PhysicalDeviceEntry: Decodable {
+    case device(PhysicalDeviceDTO)
+    case invalid(String)
+
+    init(from decoder: Decoder) throws {
+        do {
+            self = .device(try PhysicalDeviceDTO(from: decoder))
+        } catch let DecodingError.typeMismatch(_, context) {
+            let field = context.codingPath.last?.stringValue ?? "设备"
+            self = .invalid("\(field) 类型不匹配")
+        } catch {
+            self = .invalid("设备记录格式异常")
+        }
+    }
+}
+
 // details 会按需连接设备并返回实时状态与能力，列表中的 disconnected 可能只是空闲隧道。
 private struct PhysicalDeviceDetailsEnvelopeDTO: Decodable { let result: PhysicalDeviceDTO }
 private struct PhysicalDeviceDTO: Decodable {
@@ -53,6 +73,36 @@ private struct PhysicalDeviceDTO: Decodable {
     let visibilityClass: String?
     let capabilities: [PhysicalCapabilityDTO]?
     let properties: PhysicalDevicePropertiesDTO?
+
+    var isWiredIOSDevice: Bool {
+        visibilityClass?.lowercased() == "default" &&
+        properties?.hardware?.platform?.lowercased() == "ios" &&
+        properties?.hardware?.reality?.lowercased() == "physical" &&
+        properties?.connection?.transportType?.lowercased().contains("wired") == true
+    }
+
+    // 离线记录通常没有传输方式，不把它当成字段兼容性问题。
+    var missingDiscoveryField: String? {
+        if properties?.connection?.state?.lowercased() == "unavailable" || visibilityClass?.lowercased() == "simulators" {
+            return nil
+        }
+        if visibilityClass == nil {
+            return "可见性（visibilityClass）"
+        }
+        if properties?.hardware?.platform == nil {
+            return "系统平台（osPlatform / platform）"
+        }
+        if properties?.hardware?.reality == nil {
+            return "设备类型（fidelity / reality）"
+        }
+        if properties?.connection?.state?.lowercased() == "connected" && properties?.connection?.transportType == nil {
+            return "连接方式（transportType）"
+        }
+        if isWiredIOSDevice && identifier?.isEmpty != false {
+            return "设备标识（identifier）"
+        }
+        return nil
+    }
 }
 private struct PhysicalCapabilityDTO: Decodable { let featureIdentifier: String?; let name: String? }
 private struct PhysicalDevicePropertiesDTO: Decodable {
@@ -161,16 +211,67 @@ actor PhysicalDeviceAdapter {
 
     init(supervisor: CommandSupervisor) { self.supervisor = supervisor }
 
-    func destinations() async throws -> [PhysicalDeviceDestination] {
-        let result = try await supervisor.run(spec(label: "Physical device inventory", arguments: ["devicectl", "list", "devices", "--timeout", "5", "--json-output", "-", "--omit-deprecated-fields-in-json"]))
-        guard result.exitCode == 0 else { throw commandError(operation: "读取真机", result: result) }
-        guard let payload = try? JSONDecoder().decode(PhysicalDeviceListEnvelopeDTO.self, from: result.stdout) else { throw PhysicalDeviceAdapterError.commandFailed(operation: "读取真机 JSON", exitCode: result.exitCode) }
-        // 仅探测列表中可连接的有线 iOS 真机；仍以 details 的 connected 状态和真实能力作为运行门禁。
-        var destinations: [PhysicalDeviceDestination] = []; for device in payload.result.devices { if let destination = Self.makeDestination(device) { destinations.append(destination); continue }; guard let identifier = device.identifier, device.visibilityClass?.lowercased() == "default", device.properties?.hardware?.platform?.lowercased() == "ios", device.properties?.hardware?.reality?.lowercased() == "physical", device.properties?.connection?.transportType?.lowercased().contains("wired") == true, device.capabilities?.contains(where: { $0.featureIdentifier == "com.apple.coredevice.feature.connectdevice" }) == true else { continue }; guard let details = try? await supervisor.run(spec(label: "Physical device connection", arguments: ["devicectl", "device", "info", "details", "--device", identifier, "--timeout", "5", "--json-output", "-", "--omit-deprecated-fields-in-json"])), details.exitCode == 0, let envelope = try? JSONDecoder().decode(PhysicalDeviceDetailsEnvelopeDTO.self, from: details.stdout), envelope.result.identifier == identifier, let destination = Self.makeDestination(envelope.result) else { continue }; destinations.append(destination) }; return destinations
+    func destinations() async throws -> (devices: [PhysicalDeviceDestination], notices: [String]) {
+        // 列表与详情均保留 devicectl 提供的旧字段，兼容不同版本的 Xcode。
+        let result = try await supervisor.run(spec(label: "Physical device inventory", arguments: ["devicectl", "list", "devices", "--timeout", "5", "--json-output", "-"]))
+        guard result.exitCode == 0 else {
+            throw commandError(operation: "读取真机", result: result)
+        }
+        guard let payload = try? JSONDecoder().decode(PhysicalDeviceListEnvelopeDTO.self, from: result.stdout) else {
+            throw PhysicalDeviceAdapterError.invalidInventory
+        }
+
+        var destinations: [PhysicalDeviceDestination] = []
+        var notices: [String] = []
+        for (index, entry) in payload.result.devices.enumerated() {
+            let label = "设备 #\(index + 1)"
+            switch entry {
+            case .invalid(let reason):
+                notices.append("\(label) 已跳过，\(reason)")
+            case .device(let device):
+                let name = device.properties?.hardware?.marketingName ?? device.properties?.state?.name ?? label
+                if let missing = device.missingDiscoveryField {
+                    notices.append("\(name) 缺少\(missing)")
+                    continue
+                }
+                if let destination = Self.makeDestination(device) {
+                    destinations.append(destination)
+                    continue
+                }
+
+                // 空闲隧道可按需连接，详情必须与原设备一致并通过同一套有线真机检查。
+                guard device.isWiredIOSDevice, let identifier = device.identifier, !identifier.isEmpty else {
+                    continue
+                }
+                guard device.capabilities?.contains(where: { $0.featureIdentifier == "com.apple.coredevice.feature.connectdevice" }) == true else {
+                    let state = device.properties?.connection?.state ?? "缺少 state 字段"
+                    notices.append("\(name) 未建立有线连接（\(state)）")
+                    continue
+                }
+                do {
+                    let details = try await supervisor.run(spec(label: "Physical device connection", arguments: ["devicectl", "device", "info", "details", "--device", identifier, "--timeout", "5", "--json-output", "-"]))
+                    guard details.exitCode == 0 else {
+                        notices.append("\(name) 查询详情失败（exit \(details.exitCode)）")
+                        continue
+                    }
+                    let current = try JSONDecoder().decode(PhysicalDeviceDetailsEnvelopeDTO.self, from: details.stdout).result
+                    guard current.identifier == identifier, let destination = Self.makeDestination(current) else {
+                        notices.append("\(name) 详情与原设备不符或未建立有线连接")
+                        continue
+                    }
+                    destinations.append(destination)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    notices.append("\(name) 无法读取设备详情，\(error.localizedDescription)")
+                }
+            }
+        }
+        return (destinations, notices)
     }
 
     func validateSelectedDestination(_ destination: PhysicalDeviceDestination) async throws {
-        let available = try await destinations()
+        let available = try await destinations().devices
         guard available.count <= 1 else { throw PhysicalDeviceAdapterError.ambiguousDevices }
         guard let current = available.first, current.id == destination.id else { throw PhysicalDeviceAdapterError.deviceUnavailable }
         guard current.developerModeEnabled, current.supportsLaunch, current.supportsProcessControl else { throw PhysicalDeviceAdapterError.capabilityUnavailable }
@@ -345,7 +446,10 @@ actor PhysicalDeviceAdapter {
     }
 
     private static func makeDestination(_ device: PhysicalDeviceDTO) -> PhysicalDeviceDestination? {
-        guard let identifier = device.identifier, !identifier.isEmpty, device.visibilityClass?.lowercased() == "default", let properties = device.properties, properties.hardware?.platform?.lowercased() == "ios", properties.hardware?.reality?.lowercased() == "physical", properties.connection?.state?.lowercased() == "connected", properties.connection?.transportType?.lowercased().contains("wired") == true else { return nil }
+        guard device.isWiredIOSDevice, let identifier = device.identifier, !identifier.isEmpty,
+              let properties = device.properties, properties.connection?.state?.lowercased() == "connected" else {
+            return nil
+        }
         let capabilities = (device.capabilities ?? []).compactMap { capability -> String? in
             let value = [capability.featureIdentifier, capability.name].compactMap { $0 }.joined(separator: " ").lowercased()
             return value.isEmpty ? nil : value

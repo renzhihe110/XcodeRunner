@@ -299,6 +299,7 @@ final class WorkspaceModel: ObservableObject {
     @Published private(set) var filterHistory = Array((UserDefaults.standard.stringArray(forKey: "runtime-filter-history-v1") ?? []).prefix(5))
     @Published var destinations: [RunDestination] = []
     @Published var toolchainReport: ToolchainReport?
+    @Published private(set) var physicalDeviceNotices: [String] = []
     @Published var environmentMessage = "正在检查 Xcode…"
     // 刷新状态用于菜单反馈和请求互斥，不进入项目运行状态机。
     @Published private(set) var isRefreshingDestinations = false
@@ -682,6 +683,13 @@ final class WorkspaceModel: ObservableObject {
         destinations.filter { ($0.android != nil) == (tab.container.kind == .android) }
     }
 
+    private func defaultDestination(for tab: ProjectTabModel) -> RunDestination? {
+        let available = destinationsFor(tab)
+        let physical = available.filter { $0.physical != nil }
+        // 只有唯一真机时沿用默认选择。多台真机的监听目标由用户选定。
+        return physical.count == 1 ? physical.first : available.first { $0.physical == nil }
+    }
+
     func setAndroidConfiguration(_ configuration: AndroidRunConfiguration, for tabID: ProjectID) {
         guard let tab = tab(for: tabID), !tab.isBusy, !tab.isRefreshingSession else { return }
         tab.androidConfiguration = configuration
@@ -845,6 +853,7 @@ final class WorkspaceModel: ObservableObject {
 
         var refreshedDestinations: [RunDestination] = []
         var notices: [String] = []
+        var deviceNotices: [String] = []
         if report.isReady {
             do {
                 refreshedDestinations.append(contentsOf: try await simulator.destinations().map(RunDestination.simulator))
@@ -852,14 +861,14 @@ final class WorkspaceModel: ObservableObject {
                 notices.append("模拟器不可用")
             }
             do {
-                let physicalDestinations = try await physicalDevice.destinations()
-                if physicalDestinations.count == 1 {
-                    refreshedDestinations.append(.physical(physicalDestinations[0]))
-                } else if physicalDestinations.count > 1 {
-                    notices.append("检测到多台真机")
+                let (physicalDestinations, diagnostics) = try await physicalDevice.destinations()
+                deviceNotices = diagnostics
+                refreshedDestinations.append(contentsOf: physicalDestinations.map(RunDestination.physical))
+                if physicalDestinations.count > 1 {
+                    notices.append("检测到多台真机 · Runner 安装或启动需仅连接一台")
                 }
             } catch {
-                notices.append("真机不可用")
+                deviceNotices = [error.localizedDescription]
             }
         }
         do {
@@ -869,13 +878,14 @@ final class WorkspaceModel: ObservableObject {
         }
         guard !Task.isCancelled else { return }
         if destinations != refreshedDestinations { destinations = refreshedDestinations }
-        environmentMessage = ([report.message] + notices).joined(separator: " · ")
+        physicalDeviceNotices = deviceNotices
+        environmentMessage = ([report.message] + notices + deviceNotices).joined(separator: " · ")
         destinationsRefreshedAt = Date()
         // 设备消失或查询失败时保留所选 ID，Run 由当前可用列表门禁拒绝，不改选模拟器。
         var selectionChanged = false
         for tab in tabs where !tab.isBusy && tab.selectedDestinationID.isEmpty {
             // 仅初始化尚未选择的项目，真机优先；后续轮询不覆盖本次会话的手动选择。
-            if let preferred = destinationsFor(tab).first(where: { $0.physical != nil }) ?? destinationsFor(tab).first {
+            if let preferred = defaultDestination(for: tab) {
                 tab.selectedDestinationID = preferred.id
                 selectionChanged = true
             }
@@ -2301,7 +2311,9 @@ final class WorkspaceModel: ObservableObject {
             current.selectedScheme = metadata.schemes.contains(current.selectedScheme) ? current.selectedScheme : metadata.schemes.first(where: { $0 == metadata.name }) ?? metadata.schemes.first ?? ""
             current.selectedConfiguration = metadata.configurations.contains(current.selectedConfiguration) ? current.selectedConfiguration : metadata.configurations.first(where: { $0 == "Debug" }) ?? metadata.configurations.first ?? ""
             // 新打开项目沿用真机优先规则；设备尚未枚举时留空，等待刷新补齐。
-            if current.selectedDestinationID.isEmpty { current.selectedDestinationID = (destinationsFor(current).first(where: { $0.physical != nil }) ?? destinationsFor(current).first)?.id ?? "" }
+            if current.selectedDestinationID.isEmpty {
+                current.selectedDestinationID = defaultDestination(for: current)?.id ?? ""
+            }
             current.loadState = .ready
             current.statusMessage = "就绪"
             persistWorkspace()
@@ -2543,7 +2555,14 @@ final class WorkspaceModel: ObservableObject {
     }
 
     private func makeRunContext(for tab: ProjectTabModel) -> (scheme: String, configuration: String, destination: RunDestination)? {
-        guard tab.loadState == .ready, !tab.selectedScheme.isEmpty, !tab.selectedConfiguration.isEmpty, let destination = destinationsFor(tab).first(where: { $0.id == tab.selectedDestinationID }) else { return nil }
+        let available = destinationsFor(tab)
+        guard tab.loadState == .ready, !tab.selectedScheme.isEmpty, !tab.selectedConfiguration.isEmpty,
+              let destination = available.first(where: { $0.id == tab.selectedDestinationID }) else {
+            return nil
+        }
+        if destination.physical != nil, available.filter({ $0.physical != nil }).count > 1 {
+            return nil
+        }
         return (tab.selectedScheme, tab.selectedConfiguration, destination)
     }
 
